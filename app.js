@@ -253,6 +253,7 @@
     { id: "warp", name: "Warp" },
     { id: "hyperspace", name: "Hyperspace" },
     { id: "pulsar", name: "Pulsar" },
+    { id: "bigbeat", name: "Big Beat" },
   ];
   let modeIndex = 0;
   let modeToastTimer = 0;
@@ -4255,7 +4256,178 @@
     if (psLastSub !== pulsarSub) { psLastSub = pulsarSub; SPC.ps.length = 0; PS.shell.length = 0; PS.arcs.length = 0; PS.nb = 1; PS.fan = 1; PS.tension = 0; PS.reform = 1; }
     PULSAR_FNS[pulsarSub](w, h, now, kick, bass, energy, sens);
   }
-  const SPACE_MODES = { sonar: drawSonarModeV2, blackhole: drawBlackHoleMode, warp: drawWarpMode, hyperspace: drawHyperspaceMode, pulsar: drawPulsarDispatch };
+  // ===== v28: Big Beat (original) — built from listening to Fatboy Slim "Right Here, Right Now" =====
+  // Findings: rock-steady ~123-125 BPM, straight (unswung) 8th hats, snare on every beat in the main groove,
+  // ~60s build of rising energy + snare density into the drop, bar-to-bar loop repetition 0.99,
+  // mid-heavy balance (250Hz-6k = 68%) with a resonant mid sweep (303-style squelch).
+  // Visual: a 16-step "loop ring" sequencer that lights where each hit lands, an acid worm for the 303,
+  // backbeat slabs, vocal-loop stutter echoes, build tension that compresses everything, and a drop detonation.
+  const BB = { tension: 0, eSlow: 0, eFast: 0, snD: 0, arc: 0, beatT: 0, step: 0, steps: new Float32Array(16), stepK: new Float32Array(16),
+    stepS: new Float32Array(16), slabs: [], parts: [], echoes: [], cen: 0, cenS: 0, res: 0, worm: [], rot: 0, boomT: 0, hueKick: 0, dropFlash: 0, snT: 0, lastDropT: 0, rings: 1 };
+  function bbAcid() {
+    const n = freqData.length, hz = (audioCtx ? audioCtx.sampleRate : 48000) / (analyser ? analyser.fftSize : 2048);
+    const B = (f) => Math.max(1, Math.min(n - 1, Math.round(f / hz)));
+    const a = B(300), b = B(3000);
+    let s = 0, sw = 0, mx = 0;
+    for (let j = a; j <= b; j++) { const v = freqData[j]; s += v; sw += v * j; if (v > mx) mx = v; }
+    const mean = s / (b - a + 1);
+    const cen = s > 0 ? (sw / s - a) / (b - a) : 0.3; // 0..1 position of mid centroid
+    // raw (unscaled) band levels + snare-band flux, so a loud compressed master doesn't saturate
+    if (!BB.prev || BB.prev.length !== n) BB.prev = new Float32Array(n);
+    let lo = 0, sf = 0, all = 0; const l0 = B(40), l1 = B(150);
+    for (let j = l0; j <= l1; j++) lo += freqData[j];
+    for (let j = 1; j < B(8000); j++) all += freqData[j];
+    const bands = [[B(160), B(400)], [B(1500), B(5000)]];
+    for (const [x, y] of bands) for (let j = x; j <= y; j++) { const d = freqData[j] - BB.prev[j]; if (d > 0) sf += d / (y - x + 1); }
+    for (let j = 0; j < n; j++) BB.prev[j] = freqData[j];
+    return { cen, res: mean > 8 ? Math.min(1, (mx / mean - 1.6) / 3) : 0, lo: lo / (l1 - l0 + 1) / 255, all: all / B(8000) / 255, sf: sf / 255 };
+  }
+  window.__bb = BB;
+  function drawBigBeatMode(w, h, now, kick, bass, energy, sens) {
+    const E = spAnalyze(now, kick, bass, energy, sens);
+    const dt = SK.dt / 16.7, S = E.I, land = w > h, minDim = Math.min(w, h);
+    const cx = w / 2, cy = h / 2, sp = currentTheme.spectral;
+    const beatMs = 60000 / E.bpm;
+    // --- build / drop detection: energy slope + snare density ---
+    
+    const ac = bbAcid();
+    BB.sfAvg = (BB.sfAvg || 0) * 0.95 + ac.sf * 0.05;
+    const isSnare = E.live && ac.sf > 0.03 && ac.sf > BB.sfAvg * 1.8 && now - BB.snT > 150;
+    if (isSnare) { BB.snT = now; BB.snD += 1; BB.nSn = (BB.nSn || 0) + 1; }
+    BB.snD *= Math.pow(0.985, dt); // ~ hits in last ~1.1s
+    BB.snSlow = (BB.snSlow || 0) + (BB.snD - (BB.snSlow || 0)) * 0.002 * dt; // groove baseline: only RISING snare density = build
+    BB.eFast += (ac.all - BB.eFast) * 0.05; BB.eSlow += (ac.all - BB.eSlow) * 0.004; BB.loF = (BB.loF || 0) + (ac.lo - (BB.loF || 0)) * 0.1; BB.loS = (BB.loS || 0) + (ac.lo - (BB.loS || 0)) * 0.004;
+    const rising = Math.max(0, BB.eFast / Math.max(0.02, BB.eSlow) - 1);
+    const tTarget = E.live ? Math.min(1, rising * 2.5 + Math.max(0, BB.snD - (BB.snSlow || 0) * 1.15 - 0.5) * 0.18) * (BB.loF < BB.loS * 1.1 ? 1 : 0.5) : 0;
+    BB.tension += (tTarget - BB.tension) * (tTarget > BB.tension ? 0.02 : 0.05) * dt;
+    let drop = false;
+    BB.tPeak = Math.max(BB.tension, (BB.tPeak || 0) * Math.pow(0.997, dt));
+    if (E.live && (E.boom || E.kickEv || E.beat) && now - BB.lastDropT > 6000 && ((BB.tPeak > 0.28 && BB.tension < BB.tPeak * 0.8 && (BB.loF > BB.loS * 1.3 || BB.eFast > BB.eSlow * 1.2)) || (SK.drop > 0.9 && BB.tPeak > 0.15))) { BB.tPeak = 0; drop = true; BB.lastDropT = now; }
+    if (drop) { BB.nDrop = (BB.nDrop || 0) + 1; BB.dropFlash = 1; BB.tension = 0; BB.hueKick += 0.25; }
+    BB.dropFlash *= Math.pow(0.95, dt);
+    // --- long arc: grows with sustained music, decays on silence ---
+    BB.arc = Math.max(0, Math.min(1, BB.arc + (E.live ? 0.00012 * (0.5 + E.energy) + (drop ? 0.08 : 0) : -0.0015) * dt));
+    const ringsN = 1 + Math.floor(BB.arc * 3.2);
+    // --- step sequencer clock ---
+    if (E.beat) { BB.beatT = now; BB.step = ((beatCount || 1) - 1) * 4; }
+    const ph = Math.min(0.999, (now - BB.beatT) / beatMs);
+    const live = E.live && now - BB.beatT < beatMs * 3;
+    const cur = (BB.step + Math.floor(ph * 4)) % 16;
+    if (E.kickEv) BB.stepK[cur] = 1;
+    if (isSnare) BB.stepS[cur] = 1;
+    if (E.hat) BB.steps[cur] = 1;
+    for (let i = 0; i < 16; i++) { BB.stepK[i] *= 0.985; BB.stepS[i] *= 0.985; BB.steps[i] *= 0.96; }
+    // --- acid 303 ---
+    BB.cen += (ac.cen - BB.cen) * 0.25; BB.cenS += (ac.cen - BB.cenS) * 0.03;
+    const sweep = Math.min(1, Math.abs(BB.cen - BB.cenS) * 8);
+    BB.res += ((E.live ? Math.max(ac.res, sweep) * (SK.midE || 0) * 2.2 : 0) - BB.res) * 0.12;
+    // --- background: feedback zoom; build pulls IN (tension), drop blasts OUT ---
+    const zoom = 1 + 0.004 + BB.dropFlash * 0.05 - BB.tension * 0.018;
+    spFeedback(w, h, zoom, 0.55 + BB.arc * 0.15, (BB.rot * 0.02) + (E.scr > 0.4 ? SK.dir * 0.02 * E.scr : 0));
+    ctx2d.fillStyle = `rgba(4,2,10,${0.22 + (1 - SPC.act) * 0.1})`; ctx2d.fillRect(0, 0, w, h);
+    ctx2d.save();
+    const shake = (BB.tension * 0.012 + E.kf * 0.006) * minDim * S;
+    ctx2d.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+    ctx2d.globalCompositeOperation = "lighter";
+    const hueOff = BB.hueKick % 1;
+    const colA = spMix(sp.bass, sp.high, hueOff), colB = spMix(sp.mid, sp.bass, hueOff), colC = spMix(sp.high, sp.mid, hueOff);
+    const tensionWhite = (c) => spMix(c, SP_WHITE, BB.tension * 0.6);
+    // --- riser streaks converge during build ---
+    if (BB.tension > 0.08) {
+      const nS = Math.round(spCap(w, h, 9000, 12, 60) * BB.tension);
+      ctx2d.lineWidth = Math.max(1, dpr * 1.2);
+      for (let i = 0; i < nS; i++) {
+        const a = Math.random() * TAU, r1 = minDim * (0.35 + Math.random() * 0.6), r0 = r1 * (0.6 - BB.tension * 0.3);
+        ctx2d.strokeStyle = spCol(tensionWhite(colC), 0.15 + BB.tension * 0.4);
+        ctx2d.beginPath(); ctx2d.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1); ctx2d.lineTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0); ctx2d.stroke();
+      }
+    }
+    // --- loop rings (16 steps/bar); vocal loops leave stuttering echo copies ---
+    BB.rot += (0.002 + SPC.spin * 0.004 * (1 + BB.arc)) * dt * (E.scr > 0.5 ? -SK.dir * 3 : 1);
+    const baseR = minDim * (land ? 0.2 : 0.24) * (1 - BB.tension * 0.35) * (1 + E.kf * 0.12 * S + BB.dropFlash * 0.5) * (0.85 + S * 0.15);
+    const drawRing = (R, alpha, rot, wob) => {
+      for (let i = 0; i < 16; i++) {
+        const a0 = rot + (i / 16) * TAU - Math.PI / 2, a1 = a0 + TAU / 16 * 0.82;
+        const k = BB.stepK[i], s = BB.stepS[i], ht = BB.steps[i], isCur = live && i === cur;
+        const beatSeg = i % 4 === 0;
+        const col = tensionWhite(k > s ? colA : s > 0.05 ? colB : colC);
+        const lit = 0.12 + k * 0.8 + s * 0.6 + ht * 0.3 + (isCur ? 0.5 : 0) + (beatSeg ? 0.06 : 0);
+        const thick = minDim * (0.012 + k * 0.03 * S + s * 0.018) * (1 + BB.dropFlash);
+        const rr = R + (k * 0.06 + (isCur ? 0.03 : 0)) * minDim * S + wob * Math.sin(i * 2.3 + now * 0.02) * minDim * 0.01;
+        ctx2d.strokeStyle = spCol(col, Math.min(1, lit * alpha));
+        ctx2d.lineWidth = thick;
+        ctx2d.beginPath(); ctx2d.arc(cx, cy, rr, a0, a1); ctx2d.stroke();
+        if (ht > 0.4) { const am = (a0 + a1) / 2, rx = rr + thick * 1.4; ctx2d.fillStyle = spCol(SP_WHITE, ht * alpha * 0.8);
+          ctx2d.fillRect(cx + Math.cos(am) * rx - dpr * 1.5, cy + Math.sin(am) * rx - dpr * 1.5, dpr * 3, dpr * 3); }
+      }
+    };
+    // vocal hook echo stutter: snapshot ring geometry on each bar while vocals ride the loop
+    if (E.down && SK.vocal > 0.35) { BB.echoes.push({ t: now, rot: BB.rot }); if (BB.echoes.length > 4) BB.echoes.shift(); }
+    for (let e = BB.echoes.length - 1; e >= 0; e--) {
+      const ec = BB.echoes[e], age = (now - ec.t) / (beatMs * 8);
+      if (age > 1) { BB.echoes.splice(e, 1); continue; }
+      const stut = Math.floor((now - ec.t) / (beatMs / 2)) % 2 ? 1 : 0.55; // 8th-note stutter
+      drawRing(baseR * (1.25 + age * 0.9), (1 - age) * 0.5 * stut, ec.rot - age * 0.4, 0);
+    }
+    for (let r = 0; r < ringsN; r++) drawRing(baseR * (1 + r * 0.42), 1 - r * 0.22, BB.rot * (r % 2 ? -1.3 : 1) + r * 0.2, r * 0.5);
+    // --- backbeat slabs: snares slam in from alternating edges ---
+    if (isSnare) BB.slabs.push({ t: now, side: (beatCount % 2) ? 1 : -1, y: 0.2 + Math.random() * 0.6 });
+    for (let i = BB.slabs.length - 1; i >= 0; i--) {
+      const sl = BB.slabs[i], age = (now - sl.t) / 260;
+      if (age > 1) { BB.slabs.splice(i, 1); continue; }
+      const sw2 = (land ? w : w) * 0.28 * (1 - age * 0.4) * S, sh = h * (land ? 0.1 : 0.05);
+      const x = sl.side > 0 ? w - sw2 : 0, y = sl.y * h - sh / 2;
+      const g = ctx2d.createLinearGradient(sl.side > 0 ? w : 0, 0, sl.side > 0 ? w - sw2 : sw2, 0);
+      g.addColorStop(0, spCol(tensionWhite(colB), 0.7 * (1 - age))); g.addColorStop(1, spCol(colB, 0));
+      ctx2d.fillStyle = g; ctx2d.fillRect(x, y, sw2, sh);
+    }
+    if (BB.slabs.length > 8) BB.slabs.splice(0, BB.slabs.length - 8);
+    // --- acid worm: the 303 squelch snakes around the rings ---
+    const W = BB.worm, wl = 46;
+    const wr = baseR * (0.55 + BB.cen * 0.9);
+    BB.wa = (BB.wa || 0) + (0.035 + BB.res * 0.05) * dt; BB.wp = (BB.wp || 0) + (0.12 + BB.cen * 0.35) * dt;
+    const wa = BB.wa;
+    W.push([cx + Math.cos(wa) * wr * (1 + Math.sin(BB.wp) * BB.res * 0.22), cy + Math.sin(wa) * wr * (land ? 0.85 : 1.1) * (1 + Math.sin(BB.wp * 1.5 + 1) * BB.res * 0.22)]);
+    if (W.length > wl) W.shift();
+    if (BB.res > 0.05 && W.length > 2) {
+      const acid = spMix([140, 255, 40], sp.mid, 0.35);
+      for (let pass = 0; pass < 2; pass++) {
+        ctx2d.strokeStyle = spCol(pass ? SP_WHITE : acid, (pass ? 0.5 : 0.35) * Math.min(1, BB.res * 1.6));
+        ctx2d.lineWidth = minDim * (pass ? 0.004 : 0.016) * (0.5 + BB.res) * S; ctx2d.lineJoin = "round"; ctx2d.lineCap = "round";
+        ctx2d.beginPath(); ctx2d.moveTo(W[0][0], W[0][1]); for (let i = 1; i < W.length; i++) ctx2d.lineTo(W[i][0], W[i][1]); ctx2d.stroke();
+      }
+      const hd = W[W.length - 1]; spGlow(hd[0], hd[1], minDim * 0.04 * (0.5 + BB.res), acid, 0.5 * BB.res);
+    }
+    // --- particles: kicks puff, drops detonate (capped by screen) ---
+    const cap = spCap(w, h, 1800, 120, 600);
+    const P = BB.parts;
+    const spawn = (n, spd, col) => { for (let i = 0; i < n && P.length < cap; i++) { const a = Math.random() * TAU, v = spd * (0.4 + Math.random()); P.push({ x: cx + Math.cos(a) * baseR, y: cy + Math.sin(a) * baseR, vx: Math.cos(a) * v, vy: Math.sin(a) * v, l: 1, c: col, s: 1 + Math.random() * 2.5 }); } };
+    if (E.kickEv) spawn(Math.round(8 + BB.arc * 16), minDim * 0.006, colA);
+    if (drop) spawn(cap, minDim * 0.022, SP_WHITE);
+    if (E.scr > 0.5) spawn(4, minDim * 0.012, colC);
+    for (let i = P.length - 1; i >= 0; i--) {
+      const p = P[i]; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.975; p.vy *= 0.975; p.l -= 0.014 * dt;
+      if (p.l <= 0) { P[i] = P[P.length - 1]; P.pop(); continue; }
+      const c = p.c === SP_WHITE ? spMix(colA, SP_WHITE, p.l) : p.c;
+      ctx2d.fillStyle = spCol(c, p.l * 0.9); ctx2d.fillRect(p.x, p.y, p.s * dpr, p.s * dpr);
+    }
+    // --- core: kick heart, tension swells it white ---
+    spGlow(cx, cy, baseR * (0.5 + E.kf * 0.3 + BB.tension * 0.4), tensionWhite(colA), 0.2 + E.kf * 0.35 + BB.tension * 0.3 + SPC.act * 0.1);
+    ctx2d.restore();
+    // drop flash + shockwave ring
+    if (BB.dropFlash > 0.02) {
+      const age = 1 - BB.dropFlash;
+      ctx2d.save(); ctx2d.globalCompositeOperation = "lighter";
+      ctx2d.strokeStyle = spCol(SP_WHITE, BB.dropFlash * 0.9); ctx2d.lineWidth = minDim * 0.03 * BB.dropFlash;
+      ctx2d.beginPath(); ctx2d.arc(cx, cy, minDim * (0.2 + age * 1.2), 0, TAU); ctx2d.stroke();
+      if (BB.dropFlash > 0.7) { ctx2d.fillStyle = spCol(colC, (BB.dropFlash - 0.7) * 1.2); ctx2d.fillRect(0, 0, w, h); }
+      ctx2d.restore();
+    }
+    // scratch: chop the frame into stuttering horizontal slices
+    if (E.scr > 0.45) { const n = 2 + Math.round(E.scr * 4); for (let i = 0; i < n; i++) { const y = Math.random() * h, hh = Math.max(4, h * 0.03 * Math.random()), dx = SK.dir * minDim * 0.06 * E.scr; ctx2d.drawImage(els.canvas, 0, y, w, hh, dx, y, w, hh); } }
+  }
+
+  const SPACE_MODES = { sonar: drawSonarModeV2, blackhole: drawBlackHoleMode, warp: drawWarpMode, hyperspace: drawHyperspaceMode, pulsar: drawPulsarDispatch, bigbeat: drawBigBeatMode };
 
   const SK_MODES = { scratchglitch: drawScratchGlitchMode, scratchplatter: drawScratchPlatterMode, vhs: drawVhsMode,
     split: drawSplitMode, lighttrails: drawLightTrailsMode, skratchbastid: drawSkratchBastidMode };
@@ -4787,7 +4959,7 @@
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=27", { updateViaCache: "none" }).catch(() => {});
+      navigator.serviceWorker.register("./sw.js?v=28", { updateViaCache: "none" }).catch(() => {});
     });
   }
 
