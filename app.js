@@ -575,7 +575,15 @@
     }
   }
 
+  // v30: song grid from a Lighto Listen match. Real detected beats still drive the counter; the grid only
+  // decides WHICH count (1-4) a real beat is, so "1" lands on the song's downbeat. Never creates beats.
+  const songGrid = { bpm: 0, downAt: 0, until: 0 };
   function advanceBeatCounter() {
+    const now = performance.now();
+    if (songGrid.bpm && now < songGrid.until) {
+      const bm = 60000 / songGrid.bpm, k = (now - songGrid.downAt) / bm, near = Math.round(k);
+      if (Math.abs(k - near) < 0.3) { beatCount = (((near % 4) + 4) % 4) + 1; paintBeatCounter(true); return; }
+    }
     beatCount = beatCount <= 0 ? 1 : (beatCount % 4) + 1;
     paintBeatCounter(true);
   }
@@ -4434,6 +4442,7 @@
   // Thick violet ribbons pulse on every real bass hit, thin cyan streaks ride the glassy chimes/hats,
   // white flashes land on detected snares, and trail persistence stretches in big (louder-than-usual) sections.
   // Everything spawns from detected events only; silence just lets the existing light fade.
+  let AG_SNAP_K = 2.2, AG_BODY_K = 1.3, AG_CHIME_K = 1.6, AG_TONAL = 2.0;
   const AG = { cv: null, rib: [], str: [], eMed: 0, eLong: 0, big: 0, sfAvg: 0, snT: 0, flash: 0, slash: 0, kickPulse: 0, snareN: 0 };
   function drawAfterglowMode(w, h, now, kick, bass, energy, sens) {
     const E = spAnalyze(now, kick, bass, energy, sens);
@@ -4441,27 +4450,42 @@
     if (!AG.cv || AG.cv.width !== w || AG.cv.height !== h) { AG.cv = document.createElement("canvas"); AG.cv.width = w; AG.cv.height = h; const c0 = AG.cv.getContext("2d"); c0.fillStyle = "#030208"; c0.fillRect(0, 0, w, h); AG.rib.length = 0; AG.str.length = 0; }
     const c = AG.cv.getContext("2d");
     // "big section" = sustained loudness above the long-run level -> longer persistence
+    if (!AG.eLong && energy > 0.025) { AG.eLong = AG.eMed = energy; }
     AG.eMed += (energy - AG.eMed) * 0.012 * dt; AG.eLong += (energy - AG.eLong) * 0.0012 * dt;
     const bigT = E.live && AG.eLong > 0.02 ? Math.max(0, Math.min(1, 0.45 + (AG.eMed / AG.eLong - 1) * 3)) : 0;
     AG.big += (bigT - AG.big) * 0.02 * dt;
     const fade = 0.075 - 0.052 * AG.big;
     c.globalCompositeOperation = "source-over"; c.fillStyle = `rgba(3,2,8,${fade})`; c.fillRect(0, 0, w, h);
-    // snare: crisp backbeat flux (mid-low body + upper snap), same detector family as Big Beat
-    const ac = bbAcid();
-    AG.sfAvg = AG.sfAvg * 0.95 + ac.sf * 0.05;
-    const snare = E.live && ac.sf > 0.03 && ac.sf > AG.sfAvg * 1.8 && now - AG.snT > 150;
+    // v30 (tuned on the real "Wagging Tongue"): own band-flux detectors. Snare = upper "snap" (2-6 kHz) AND
+    // body (180-350 Hz) rising together, with a refractory; chimes = tonal onsets in 1.2-6 kHz with a narrow peak.
+    const nB = freqData.length, hzB = (audioCtx ? audioCtx.sampleRate : 48000) / (analyser ? analyser.fftSize : 2048);
+    const BI = (f) => Math.max(1, Math.min(nB - 1, Math.round(f / hzB)));
+    if (!AG.prev || AG.prev.length !== nB) AG.prev = new Float32Array(nB);
+    const flux = (a, b) => { let s = 0; for (let j = BI(a); j <= BI(b); j++) { const d = freqData[j] - AG.prev[j]; if (d > 0) s += d; } return s / (BI(b) - BI(a) + 1) / 255; };
+    const fSnap = flux(2000, 6000), fBody = flux(180, 350), fChime = flux(1200, 6000);
+    let cMax = 0, cSum = 0; for (let j = BI(1200); j <= BI(6000); j++) { const v = freqData[j]; cSum += v; if (v > cMax) cMax = v; }
+    const tonal = cSum > 0 ? cMax / (cSum / (BI(6000) - BI(1200) + 1)) : 0;
+    for (let j = 0; j < nB; j++) AG.prev[j] = freqData[j];
+    AG.snapAvg = (AG.snapAvg || 0) * 0.96 + fSnap * 0.04; AG.bodyAvg = (AG.bodyAvg || 0) * 0.96 + fBody * 0.04; AG.chAvg = (AG.chAvg || 0) * 0.94 + fChime * 0.06;
+    const beatMsA = 60000 / E.bpm;
+    const snare = E.live && fSnap > 0.02 && fSnap > AG.snapAvg * AG_SNAP_K && fBody > AG.bodyAvg * AG_BODY_K && now - AG.snT > Math.max(260, beatMsA * 0.6);
     if (snare) { AG.snT = now; AG.flash = 1; AG.slash = 1; AG.snareN++; }
+    const chime = E.live && !snare && fChime > 0.008 && fChime > AG.chAvg * AG_CHIME_K && tonal > AG_TONAL && now - (AG.chT || 0) > 110;
+    if (chime) { AG.chT = now; AG.chN = (AG.chN || 0) + 1; }
     AG.flash *= Math.pow(0.86, dt); AG.slash *= Math.pow(0.8, dt);
     AG.kickPulse = Math.max(AG.kickPulse * Math.pow(0.88, dt), E.kf || 0);
     const sp = currentTheme.spectral, VIO = sp.bass, CY = sp.mid, WH = [255, 255, 255];
     const base = h * 0.94, capR = spCap(w, h, 14000, 8, 28), capS = spCap(w, h, 700, 80, 420);
     // thick ribbons: one per real bass hit (kick/808 or strong beat); downbeat adds a pair
-    const bassHit = E.kickEv || E.boom || (E.beat && E.beat.strength > 0.6);
+    const bassHit = (E.kickEv || E.boom || (E.beat && E.beat.strength > 0.6)) && now - (AG.ribT || 0) > (60000 / E.bpm) * 0.45;
+    if (bassHit) AG.ribT = now;
     const addRib = (x, wd, vy) => { if (AG.rib.length < capR) AG.rib.push({ x, y: base - 4, vx: (Math.random() - 0.5) * 0.5 * dpr, vy: -vy * dpr, ph: Math.random() * 6.28, fr: 0.012 + Math.random() * 0.012, amp: (0.25 + Math.random() * 0.5) * dpr, wd, l: 1, dec: 0.0045 - AG.big * 0.0025 }); };
+    if (bassHit) AG.ribN = (AG.ribN || 0) + 1;
     if (bassHit) { addRib(w * (0.18 + Math.random() * 0.64), (7 + 8 * Math.min(1, E.kick)) * dpr * (0.7 + S * 0.3), 1.6 + Math.min(1, E.kick) * 1.8); if (E.down) { addRib(w * 0.3, 14 * dpr, 2.6); addRib(w * 0.7, 14 * dpr, 2.6); } }
     // thin cyan streaks on chimes/hats (+ bright spectrum peaks up top)
     const addStr = (x, y, big) => { if (AG.str.length < capS) AG.str.push({ x, y, vx: (Math.random() - 0.5) * (big ? 5 : 2.2) * dpr, vy: -(0.8 + Math.random() * 2) * dpr, l: 1, dec: 0.012 - AG.big * 0.006 }); };
-    if (E.hat) for (let k = 0; k < 5; k++) addStr(Math.random() * w, base - Math.random() * h * 0.45, true);
+    if (E.hat) AG.hatN = (AG.hatN || 0) + 1;
+    if (E.hat || chime) for (let k = 0; k < (chime ? 4 : 3); k++) addStr(Math.random() * w, base - Math.random() * h * 0.45, true);
     const N = 64, peaks = [];
     for (let i = 0; i < N; i++) peaks.push(smoothed[Math.floor((i / N) * BAR_COUNT)]);
     if (E.live) for (let i = Math.floor(N * 0.5); i < N; i++) if (peaks[i] > 0.34 && Math.random() < peaks[i] * 0.07) addStr((i + 0.5) / N * w, base - peaks[i] * h * 0.2, false);
@@ -5028,7 +5052,7 @@
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=29", { updateViaCache: "none" }).catch(() => {});
+      navigator.serviceWorker.register("./sw.js?v=30", { updateViaCache: "none" }).catch(() => {});
     });
   }
 
@@ -5053,6 +5077,11 @@
     isRunning: () => running,
     getStream: () => mediaStream,
     setStatus: (t, m) => setStatus(t, m),
+    getAudio: () => ({ context: audioCtx, source: sourceNode }),
+    // grid: { bpm, downAt (performance.now() ms of a downbeat), until (ms) } or null to clear
+    setBeatGrid: (g) => { songGrid.bpm = g && g.bpm > 40 && g.bpm < 220 ? g.bpm : 0; songGrid.downAt = g ? g.downAt : 0; songGrid.until = g ? g.until : 0; },
+    beatGrid: () => Object.assign({}, songGrid),
+    beatCount: () => beatCount,
   };
 
   restoreCustomColors();

@@ -1232,3 +1232,13 @@ html, body {
 .ss-mini { min-height: 34px; padding: 0 14px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.07); color: #fff; font-weight: 700; }
 .song-sheet > * { flex-shrink: 0; }
 .ss-list { max-height: 30vh; }
+
+/* v30: Lighto Listen */
+.ss-row { display: flex; gap: 6px; }
+.ss-row .ss-listen { flex: 1; }
+.ss-auto { min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.16); background: rgba(255,255,255,0.05); color: #dfe6ee; font: 700 0.75rem -apple-system, sans-serif; touch-action: manipulation; }
+.ss-auto.on { color: #000; background: var(--cyan); border-color: var(--cyan); box-shadow: 0 0 10px rgba(var(--cyan-rgb),0.5); }
+.ss-apple { display: block; text-align: center; padding: 10px; border-radius: 12px; text-decoration: none; color: #fff; font: 800 0.82rem -apple-system, sans-serif;
+  background: linear-gradient(135deg, #fa2d48, #a833ff); }
+.ss-apple[hidden] { display: none; }
+.ss-hist { max-height: 26vh; margin-top: 6px; }
