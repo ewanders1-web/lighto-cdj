@@ -254,9 +254,12 @@
     { id: "hyperspace", name: "Hyperspace" },
     { id: "pulsar", name: "Pulsar" },
     { id: "bigbeat", name: "Big Beat" },
+    { id: "afterglow", name: "Afterglow" },
   ];
   let modeIndex = 0;
   let modeToastTimer = 0;
+  // v29: BPM hint from a song preset; only used for spin/drift speed when no real BPM is detected (never creates beats)
+  const songHint = { bpm: 0 };
 
   function currentMode() {
     return MODES[modeIndex].id;
@@ -3248,6 +3251,7 @@
     return sp.ang;
   }
   let energyLive = false;
+  let lastEnergy = 0;
   function skBg(a) { ctx2d.fillStyle = `rgba(3,4,6,${a})`; ctx2d.fillRect(0, 0, els.canvas.width, els.canvas.height); }
   function skKickGlow(w, h, amt) {
     if (amt < 0.02) return;
@@ -3584,7 +3588,7 @@
   function spCol(c, a) { return hueRgba(c[0], c[1], c[2], a); }
   function spMix(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
   const SP_WHITE = [255, 255, 255];
-  function spBpm(now) { const b = deckBpm(decks[0], now) || (bpmConfident && bpmDisplay > 0 ? bpmDisplay : 0); return b > 40 && b < 200 ? b : 90; }
+  function spBpm(now) { const b = deckBpm(decks[0], now) || (bpmConfident && bpmDisplay > 0 ? bpmDisplay : 0); return b > 40 && b < 200 ? b : (songHint.bpm || 90); }
   // shared per-frame analysis: returns events this frame (no events on silence)
   function spAnalyze(now, kick, bass, energy, sens) {
     sampleAndPushWave(kick, bass, energy, sens, now);
@@ -4282,7 +4286,6 @@
     for (let j = 0; j < n; j++) BB.prev[j] = freqData[j];
     return { cen, res: mean > 8 ? Math.min(1, (mx / mean - 1.6) / 3) : 0, lo: lo / (l1 - l0 + 1) / 255, all: all / B(8000) / 255, sf: sf / 255 };
   }
-  window.__bb = BB;
   function drawBigBeatMode(w, h, now, kick, bass, energy, sens) {
     const E = spAnalyze(now, kick, bass, energy, sens);
     const dt = SK.dt / 16.7, S = E.I, land = w > h, minDim = Math.min(w, h);
@@ -4427,7 +4430,72 @@
     if (E.scr > 0.45) { const n = 2 + Math.round(E.scr * 4); for (let i = 0; i < n; i++) { const y = Math.random() * h, hh = Math.max(4, h * 0.03 * Math.random()), dx = SK.dir * minDim * 0.06 * E.scr; ctx2d.drawImage(els.canvas, 0, y, w, hh, dx, y, w, hh); } }
   }
 
-  const SPACE_MODES = { sonar: drawSonarModeV2, blackhole: drawBlackHoleMode, warp: drawWarpMode, hyperspace: drawHyperspaceMode, pulsar: drawPulsarDispatch, bigbeat: drawBigBeatMode };
+  // ===== v29: Afterglow — Light Trails family, tuned for "Wagging Tongue"-style dark synth-pop =====
+  // Thick violet ribbons pulse on every real bass hit, thin cyan streaks ride the glassy chimes/hats,
+  // white flashes land on detected snares, and trail persistence stretches in big (louder-than-usual) sections.
+  // Everything spawns from detected events only; silence just lets the existing light fade.
+  const AG = { cv: null, rib: [], str: [], eMed: 0, eLong: 0, big: 0, sfAvg: 0, snT: 0, flash: 0, slash: 0, kickPulse: 0, snareN: 0 };
+  function drawAfterglowMode(w, h, now, kick, bass, energy, sens) {
+    const E = spAnalyze(now, kick, bass, energy, sens);
+    const dt = SK.dt / 16.7, minDim = Math.min(w, h), S = E.I;
+    if (!AG.cv || AG.cv.width !== w || AG.cv.height !== h) { AG.cv = document.createElement("canvas"); AG.cv.width = w; AG.cv.height = h; const c0 = AG.cv.getContext("2d"); c0.fillStyle = "#030208"; c0.fillRect(0, 0, w, h); AG.rib.length = 0; AG.str.length = 0; }
+    const c = AG.cv.getContext("2d");
+    // "big section" = sustained loudness above the long-run level -> longer persistence
+    AG.eMed += (energy - AG.eMed) * 0.012 * dt; AG.eLong += (energy - AG.eLong) * 0.0012 * dt;
+    const bigT = E.live && AG.eLong > 0.02 ? Math.max(0, Math.min(1, 0.45 + (AG.eMed / AG.eLong - 1) * 3)) : 0;
+    AG.big += (bigT - AG.big) * 0.02 * dt;
+    const fade = 0.075 - 0.052 * AG.big;
+    c.globalCompositeOperation = "source-over"; c.fillStyle = `rgba(3,2,8,${fade})`; c.fillRect(0, 0, w, h);
+    // snare: crisp backbeat flux (mid-low body + upper snap), same detector family as Big Beat
+    const ac = bbAcid();
+    AG.sfAvg = AG.sfAvg * 0.95 + ac.sf * 0.05;
+    const snare = E.live && ac.sf > 0.03 && ac.sf > AG.sfAvg * 1.8 && now - AG.snT > 150;
+    if (snare) { AG.snT = now; AG.flash = 1; AG.slash = 1; AG.snareN++; }
+    AG.flash *= Math.pow(0.86, dt); AG.slash *= Math.pow(0.8, dt);
+    AG.kickPulse = Math.max(AG.kickPulse * Math.pow(0.88, dt), E.kf || 0);
+    const sp = currentTheme.spectral, VIO = sp.bass, CY = sp.mid, WH = [255, 255, 255];
+    const base = h * 0.94, capR = spCap(w, h, 14000, 8, 28), capS = spCap(w, h, 700, 80, 420);
+    // thick ribbons: one per real bass hit (kick/808 or strong beat); downbeat adds a pair
+    const bassHit = E.kickEv || E.boom || (E.beat && E.beat.strength > 0.6);
+    const addRib = (x, wd, vy) => { if (AG.rib.length < capR) AG.rib.push({ x, y: base - 4, vx: (Math.random() - 0.5) * 0.5 * dpr, vy: -vy * dpr, ph: Math.random() * 6.28, fr: 0.012 + Math.random() * 0.012, amp: (0.25 + Math.random() * 0.5) * dpr, wd, l: 1, dec: 0.0045 - AG.big * 0.0025 }); };
+    if (bassHit) { addRib(w * (0.18 + Math.random() * 0.64), (7 + 8 * Math.min(1, E.kick)) * dpr * (0.7 + S * 0.3), 1.6 + Math.min(1, E.kick) * 1.8); if (E.down) { addRib(w * 0.3, 14 * dpr, 2.6); addRib(w * 0.7, 14 * dpr, 2.6); } }
+    // thin cyan streaks on chimes/hats (+ bright spectrum peaks up top)
+    const addStr = (x, y, big) => { if (AG.str.length < capS) AG.str.push({ x, y, vx: (Math.random() - 0.5) * (big ? 5 : 2.2) * dpr, vy: -(0.8 + Math.random() * 2) * dpr, l: 1, dec: 0.012 - AG.big * 0.006 }); };
+    if (E.hat) for (let k = 0; k < 5; k++) addStr(Math.random() * w, base - Math.random() * h * 0.45, true);
+    const N = 64, peaks = [];
+    for (let i = 0; i < N; i++) peaks.push(smoothed[Math.floor((i / N) * BAR_COUNT)]);
+    if (E.live) for (let i = Math.floor(N * 0.5); i < N; i++) if (peaks[i] > 0.34 && Math.random() < peaks[i] * 0.07) addStr((i + 0.5) / N * w, base - peaks[i] * h * 0.2, false);
+    c.globalCompositeOperation = "lighter"; c.lineCap = "round";
+    for (let i = AG.rib.length - 1; i >= 0; i--) {
+      const r = AG.rib[i], ox = r.x, oy = r.y;
+      r.ph += r.fr * 16.7 * dt; r.x += (r.vx + Math.sin(r.ph) * r.amp * 1.6) * dt; r.y += r.vy * dt; r.vy *= Math.pow(0.996, dt); r.l -= r.dec * dt;
+      if (r.l <= 0 || r.y < -30) { AG.rib.splice(i, 1); continue; }
+      const pulse = 0.55 + 1.1 * AG.kickPulse; // ribbons breathe with live bass
+      c.strokeStyle = spCol(VIO, Math.min(1, r.l * 0.75)); c.lineWidth = r.wd * pulse * (0.4 + r.l * 0.6);
+      c.beginPath(); c.moveTo(ox, oy); c.lineTo(r.x, r.y); c.stroke();
+      c.strokeStyle = spCol(spMix(VIO, WH, 0.55), r.l * 0.35); c.lineWidth = r.wd * pulse * 0.28; c.beginPath(); c.moveTo(ox, oy); c.lineTo(r.x, r.y); c.stroke();
+    }
+    for (let i = AG.str.length - 1; i >= 0; i--) {
+      const p = AG.str[i], ox = p.x, oy = p.y;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= Math.pow(0.985, dt); p.l -= p.dec * dt;
+      if (p.l <= 0 || p.y < -20) { AG.str.splice(i, 1); continue; }
+      c.strokeStyle = spCol(CY, p.l * 0.85); c.lineWidth = 1.3 * dpr; c.beginPath(); c.moveTo(ox, oy); c.lineTo(p.x, p.y); c.stroke();
+    }
+    // snare: white streak burst on the persistent layer
+    if (snare) { for (let k = 0; k < 16; k++) { const y = Math.random() * h * 0.85, x = Math.random() * w, len = (0.08 + Math.random() * 0.25) * w; c.strokeStyle = `rgba(255,255,255,${0.35 + Math.random() * 0.5})`; c.lineWidth = (1 + Math.random() * 1.5) * dpr; c.beginPath(); c.moveTo(x, y); c.lineTo(x + len * (Math.random() < 0.5 ? -1 : 1), y + (Math.random() - 0.5) * 6 * dpr); c.stroke(); } }
+    ctx2d.globalCompositeOperation = "source-over"; ctx2d.globalAlpha = 1;
+    ctx2d.drawImage(AG.cv, 0, 0);
+    // live bottom waveform in violet with a white edge
+    ctx2d.beginPath(); ctx2d.moveTo(0, base);
+    for (let i = 0; i < N; i++) ctx2d.lineTo((i + 0.5) / N * w, base - peaks[i] * h * 0.15);
+    ctx2d.lineTo(w, base); ctx2d.closePath();
+    ctx2d.fillStyle = spCol(VIO, 0.35); ctx2d.fill(); ctx2d.strokeStyle = "rgba(255,255,255,0.8)"; ctx2d.lineWidth = 1.5 * dpr; ctx2d.stroke();
+    // white flash on the snare + a thin horizontal slash
+    if (AG.flash > 0.02) { ctx2d.fillStyle = `rgba(255,255,255,${AG.flash * 0.2})`; ctx2d.fillRect(0, 0, w, h); }
+    if (AG.slash > 0.05) { const y = h * (0.3 + 0.4 * ((AG.snareN * 0.37) % 1)); const g = ctx2d.createLinearGradient(0, y, w, y); g.addColorStop(0, "rgba(255,255,255,0)"); g.addColorStop(0.5, `rgba(255,255,255,${AG.slash * 0.9})`); g.addColorStop(1, "rgba(255,255,255,0)"); ctx2d.fillStyle = g; ctx2d.fillRect(0, y - dpr, w, 2 * dpr); }
+  }
+
+  const SPACE_MODES = { sonar: drawSonarModeV2, blackhole: drawBlackHoleMode, warp: drawWarpMode, hyperspace: drawHyperspaceMode, pulsar: drawPulsarDispatch, bigbeat: drawBigBeatMode, afterglow: drawAfterglowMode };
 
   const SK_MODES = { scratchglitch: drawScratchGlitchMode, scratchplatter: drawScratchPlatterMode, vhs: drawVhsMode,
     split: drawSplitMode, lighttrails: drawLightTrailsMode, skratchbastid: drawSkratchBastidMode };
@@ -4499,6 +4567,7 @@
     }
 
     energy /= BAR_COUNT;
+    lastEnergy = energy;
 
     // Kick/808 boom first; lighter beat fills the rest
     if (!detect808(kick, bass, energy, sens, now)) {
@@ -4959,9 +5028,32 @@
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=28", { updateViaCache: "none" }).catch(() => {});
+      navigator.serviceWorker.register("./sw.js?v=29", { updateViaCache: "none" }).catch(() => {});
     });
   }
+
+  // v29: small public surface for songid.js (song ID + per-song presets)
+  window.LightoCore = {
+    modes: MODES.map((m) => ({ id: m.id, name: m.name })),
+    pulsarSubs: PULSAR_SUBS.map((m) => m.id),
+    themeIds: () => Object.keys(THEMES),
+    currentMode: () => currentMode(),
+    setMode: (id) => { if (MODES.some((m) => m.id === id)) { setMode(id, true); } },
+    setPulsarSub: (id) => { const i = PULSAR_SUBS.findIndex((m) => m.id === id); if (i >= 0) { pulsarSub = i; try { localStorage.setItem(PSUB_KEY, id); } catch (_) {} try { syncPulsarChips(); } catch (_) {} } },
+    getPulsarSub: () => PULSAR_SUBS[pulsarSub].id,
+    applyTheme: (id) => applyTheme(THEMES[id] ? id : "serato", true),
+    getTheme: () => currentTheme.id,
+    setSens: (v) => { if (els.sensitivity) els.sensitivity.value = String(v); },
+    getSens: () => parseFloat(els.sensitivity.value) || 2.6,
+    setScale: (v) => setUserScale(v, true),
+    getScale: () => userScale,
+    setBpmHint: (b) => { songHint.bpm = b > 40 && b < 200 ? b : 0; },
+    detectedBpm: () => (bpmConfident && bpmDisplay > 0 ? bpmDisplay : 0),
+    energy: () => lastEnergy,
+    isRunning: () => running,
+    getStream: () => mediaStream,
+    setStatus: (t, m) => setStatus(t, m),
+  };
 
   restoreCustomColors();
   buildThemeChips();

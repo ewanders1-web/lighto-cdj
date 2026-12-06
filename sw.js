@@ -1,11 +1,12 @@
 /* Lighto offline shell */
-const CACHE = "lighto-v28";
+const CACHE = "lighto-v29";
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=28",
-  "./themes.js?v=28",
-  "./app.js?v=28",
+  "./styles.css?v=29",
+  "./themes.js?v=29",
+  "./app.js?v=29",
+  "./songid.js?v=29",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
