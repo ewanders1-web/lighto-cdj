@@ -1242,3 +1242,12 @@ html, body {
   background: linear-gradient(135deg, #fa2d48, #a833ff); }
 .ss-apple[hidden] { display: none; }
 .ss-hist { max-height: 26vh; margin-top: 6px; }
+
+/* v31: Decks platter scratching */
+#viz.decks-touch { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.deck-tools { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); z-index: 39; padding: 3px; border-radius: 999px;
+  background: rgba(6,8,12,0.55); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.deck-tools[hidden] { display: none; }
+.deck-tools button { min-height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.14); background: transparent;
+  color: rgba(255,255,255,0.7); font: 700 0.68rem/1 -apple-system, sans-serif; letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap; touch-action: manipulation; }
+.deck-tools button.on { color: #000; background: #ff46d2; border-color: #ff46d2; box-shadow: 0 0 10px rgba(255,70,210,0.5); }

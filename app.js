@@ -284,6 +284,7 @@
     if (i >= 0) modeIndex = i;
     syncModeBtn();
     try { syncPulsarChips(); } catch (_) {}
+    try { syncDeckTouch(); } catch (_) {}
     if (persist !== false) {
       try {
         localStorage.setItem(MODE_KEY, MODES[modeIndex].id);
@@ -2559,7 +2560,7 @@
   function wvAt(i) { return (wvWrite - 1 - i + WV_COLS * 2) % WV_COLS; }
 
   // ---- v23: Decks beat clock (per-deck onset detectors, phase-locked) ----
-  function mkDeck() { return { beats: [], count: 0, intervals: [], interval: 500, lastT: 0, flash: 0, down: false, angFrom: 0, angTo: 0, stepT: 0, avg: 0, prev: 0, seenMain: 0 }; }
+  function mkDeck() { return { held: false, pid: null, holdAng: 0, offAng: 0, offVel: 0, view: 0, vt: 0, scrVel: 0, scr: 0, scrDir: 0, scrKick: 0, lastAng: 0, lastMoveT: 0, scrFlip: 0, beats: [], count: 0, intervals: [], interval: 500, lastT: 0, flash: 0, down: false, angFrom: 0, angTo: 0, stepT: 0, avg: 0, prev: 0, seenMain: 0 }; }
   const decks = [mkDeck(), mkDeck()];
   function deckBeat(d, now) {
     if (d.lastT > 0) {
@@ -2618,6 +2619,133 @@
     }
     for (const d of decks) d.flash *= 0.88;
   }
+
+  // ---- v31: touch scratching on the Decks platters ----
+  // Real hand input (not mic-derived): grab a platter, drag around its centre, it follows
+  // your finger (angular delta), then a motor-style spring eases it back to the beat spin.
+  const SCR_KEY = "lighto-scratch-sound";
+  const MOTOR_VEL = 3.5; // rad/s, nominal platter speed used for release momentum
+  const deckLayout = [null, null];
+  let scratchHeld = 0, scratchEver = false;
+  const wrapPi = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
+  const scrSnd = { on: false, ctx: null, master: null, voices: [], buf: null };
+  try { scrSnd.on = localStorage.getItem(SCR_KEY) === "1"; } catch (_) {}
+
+  function scrEnsureAudio() {
+    if (!scrSnd.on) return false;
+    try {
+      if (!scrSnd.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return false;
+        const ctx = new AC();
+        scrSnd.ctx = ctx;
+        scrSnd.master = ctx.createGain(); scrSnd.master.gain.value = 0.7;
+        scrSnd.master.connect(ctx.destination);
+        // 1.6 s of "record": dark noise + crackle + a gritty low saw so pitch bends are audible
+        const len = Math.floor(ctx.sampleRate * 1.6), buf = ctx.createBuffer(1, len, ctx.sampleRate), ch = buf.getChannelData(0);
+        let lp = 0;
+        for (let i = 0; i < len; i++) {
+          lp += (Math.random() * 2 - 1 - lp) * 0.35;
+          const saw = (((i * 110) / ctx.sampleRate) % 1) * 2 - 1;
+          const crackle = Math.random() < 0.004 ? (Math.random() * 2 - 1) * 1.2 : 0;
+          ch[i] = lp * 0.8 + saw * 0.25 + crackle;
+        }
+        // seamless loop: short crossfade at the seam
+        const xf = Math.floor(ctx.sampleRate * 0.02);
+        for (let i = 0; i < xf; i++) { const t = i / xf; ch[len - xf + i] = ch[len - xf + i] * (1 - t) + ch[i] * t; }
+        scrSnd.buf = buf;
+        for (let k = 0; k < 2; k++) {
+          const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true; src.loopEnd = (len - xf) / ctx.sampleRate;
+          const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 800; bp.Q.value = 1.1;
+          const g = ctx.createGain(); g.gain.value = 0;
+          src.connect(bp); bp.connect(g); g.connect(scrSnd.master);
+          src.start();
+          scrSnd.voices.push({ src, bp, g, dir: 0 });
+        }
+      }
+      if (scrSnd.ctx.state === "suspended") scrSnd.ctx.resume().catch(() => {});
+      return true;
+    } catch (_) { return false; }
+  }
+  function scrVoice(i, vel, active, flipped) {
+    const c = scrSnd.ctx, v = scrSnd.voices[i];
+    if (!scrSnd.on || !c || !v) return;
+    const t = c.currentTime, a = Math.abs(vel);
+    const on = active && a > 0.5;
+    if (flipped && on) { v.g.gain.cancelScheduledValues(t); v.g.gain.setValueAtTime(0, t); }
+    v.src.playbackRate.setTargetAtTime(Math.max(0.12, Math.min(3.5, a / MOTOR_VEL)), t, 0.015);
+    v.bp.frequency.setTargetAtTime(Math.max(350, Math.min(5200, 350 + a * 330)), t, 0.02);
+    v.g.gain.setTargetAtTime(on ? Math.min(0.55, a / 14) : 0, t, on ? 0.02 : 0.035);
+  }
+  function setScratchSound(on, fromGesture) {
+    scrSnd.on = !!on;
+    try { localStorage.setItem(SCR_KEY, on ? "1" : "0"); } catch (_) {}
+    if (on && fromGesture) scrEnsureAudio();
+    if (!on) for (let i = 0; i < 2; i++) scrVoice(i, 0, false);
+    syncDeckTools();
+  }
+  function syncDeckTools() {
+    const el = document.getElementById("deckTools");
+    if (!el) return;
+    el.hidden = currentMode() !== "decks";
+    const b = el.querySelector("button");
+    if (b) { b.textContent = "Scratch sound: " + (scrSnd.on ? "On" : "Off"); b.classList.toggle("on", scrSnd.on); b.setAttribute("aria-pressed", String(scrSnd.on)); }
+  }
+  function syncDeckTouch() {
+    els.canvas.classList.toggle("decks-touch", currentMode() === "decks");
+    syncDeckTools();
+  }
+
+  // Advance one deck's displayed angle: follow the finger while held, spring back after.
+  function deckScratchTick(d, i, now) {
+    const dt = Math.min(0.05, d.vt ? (now - d.vt) / 1000 : 0.016); d.vt = now;
+    const motor = deckAngle(d, now);
+    let flipped = false;
+    if (d.held) {
+      d.view = d.holdAng; d.offAng = d.view - motor;
+      if (now - d.lastMoveT > 45) d.scrVel *= 0.78; // finger still => velocity bleeds off
+      if (d.scrFlip) { flipped = true; d.scrFlip = 0; }
+    } else if (d.offAng !== 0 || d.offVel !== 0) {
+      // critically-ish damped spring = motor catching the platter up
+      const k = 70, c = 11, n = Math.max(1, Math.ceil(dt / 0.004)), h = dt / n;
+      for (let s = 0; s < n; s++) { d.offVel += (-k * d.offAng - c * d.offVel) * h; d.offAng += d.offVel * h; }
+      if (Math.abs(d.offAng) < 0.002 && Math.abs(d.offVel) < 0.03) { d.offAng = 0; d.offVel = 0; }
+      d.view = motor + d.offAng;
+      d.scrVel = d.offVel + MOTOR_VEL * (Math.abs(d.offAng) > 0.01 ? 1 : 0);
+    } else d.view = motor;
+    const amt = Math.min(1, Math.abs(d.scrVel) / 12);
+    d.scr = d.held ? Math.max(d.scr * 0.9, amt) : Math.max(d.scr * 0.9, d.offAng !== 0 ? Math.min(0.5, amt) : 0);
+    if (d.scr < 0.01) d.scr = 0;
+    d.scrKick *= 0.88;
+    if (d.scr > 0.08 && d.scrVel) {
+      d.scrDir = Math.sign(d.scrVel);
+      SK.scratchT = now; SK.dir = d.scrDir; SK.scratch = Math.max(SK.scratch, d.scr); SK.scratchN++;
+    }
+    scrVoice(i, d.held ? d.scrVel : 0, d.held, flipped);
+  }
+  function scratchReleaseDeck(d) {
+    if (!d.held) return;
+    d.held = false; d.pid = null; scratchHeld = Math.max(0, scratchHeld - 1);
+    d.offAng = wrapPi(d.offAng); // same visual position, shortest way home
+    d.offVel = Math.max(-40, Math.min(40, d.scrVel)) - MOTOR_VEL;
+  }
+  function scratchReleaseAll() { for (const d of decks) scratchReleaseDeck(d); }
+  function deckHit(clientX, clientY) {
+    if (currentMode() !== "decks" || !running) return -1;
+    const rect = els.canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) * (els.canvas.width / rect.width), y = (clientY - rect.top) * (els.canvas.height / rect.height);
+    for (let i = 0; i < 2; i++) {
+      const L = deckLayout[i]; if (!L) continue;
+      if (Math.hypot(x - L.cx, y - L.cy) <= L.r * 1.08) return i;
+    }
+    return -1;
+  }
+  function deckPointAngle(e, i) {
+    const rect = els.canvas.getBoundingClientRect(), L = deckLayout[i];
+    const x = (e.clientX - rect.left) * (els.canvas.width / rect.width), y = (e.clientY - rect.top) * (els.canvas.height / rect.height);
+    return { a: Math.atan2(y - L.cy, x - L.cx), dist: Math.hypot(x - L.cx, y - L.cy) / L.r };
+  }
+
   function vivid(r, g, b, boost) {
     const mx = Math.max(r, g, b, 1), mn = Math.min(r, g, b);
     const s = 1.6; // push saturation
@@ -2783,8 +2911,9 @@
 
   function sxPlatter(cx, cy, r, now, label, d) {
     const bpm = deckBpm(d, now);
-    const ang = deckAngle(d, now) - Math.PI / 2;
-    const f = d.flash, rgb = d.down && f > 0.05 ? "255,150,30" : "0,230,255";
+    const ang = (d.view || 0) - Math.PI / 2;
+    const f = d.flash, sc = d.scr;
+    const rgb = sc > 0.06 ? "255,70,210" : d.down && f > 0.05 ? "255,150,30" : "0,230,255";
     ctx2d.fillStyle = "#0b0d11";
     ctx2d.beginPath(); ctx2d.arc(cx, cy, r, 0, Math.PI * 2); ctx2d.fill();
     ctx2d.strokeStyle = "rgba(255,255,255,0.08)";
@@ -2796,10 +2925,24 @@
       ctx2d.fillStyle = q === 0 ? "rgba(255,150,30,0.9)" : "rgba(255,255,255,0.4)";
       ctx2d.beginPath(); ctx2d.arc(cx + Math.cos(a) * r * 0.97, cy + Math.sin(a) * r * 0.97, (q === 0 ? 3 : 2) * dpr, 0, Math.PI * 2); ctx2d.fill();
     }
-    ctx2d.strokeStyle = `rgba(${rgb},${0.3 + f * 0.7})`;
-    ctx2d.lineWidth = (2 + f * (d.down ? 7 : 4)) * dpr;
+    if (d.scrKick > 0.02) { ctx2d.fillStyle = `rgba(255,255,255,${d.scrKick * 0.22})`; ctx2d.beginPath(); ctx2d.arc(cx, cy, r, 0, Math.PI * 2); ctx2d.fill(); }
+    if (d.held) { ctx2d.setLineDash([6 * dpr, 6 * dpr]); ctx2d.strokeStyle = "rgba(255,255,255,0.4)"; ctx2d.lineWidth = dpr; ctx2d.beginPath(); ctx2d.arc(cx, cy, r * 0.82, 0, Math.PI * 2); ctx2d.stroke(); ctx2d.setLineDash([]); }
+    if (sc > 0.04) { // motion-blur wake behind the marker, opposite to the direction of travel
+      const dirn = d.scrDir || 1, span = Math.min(1.6, 0.25 + sc * 1.4);
+      ctx2d.save(); ctx2d.lineCap = "round";
+      for (let q = 0; q < 8; q++) {
+        const a0 = ang - dirn * span * (q / 8), a1 = ang - dirn * span * ((q + 1) / 8);
+        ctx2d.strokeStyle = `rgba(255,${120 + q * 12},240,${(1 - q / 8) * 0.8 * Math.min(1, sc * 1.6)})`;
+        ctx2d.lineWidth = (3 + sc * 7) * dpr * (1 - q / 12);
+        ctx2d.beginPath(); ctx2d.arc(cx, cy, r * 0.9, Math.min(a0, a1), Math.max(a0, a1)); ctx2d.stroke();
+      }
+      ctx2d.restore();
+    }
+    const gl = Math.max(f, sc);
+    ctx2d.strokeStyle = `rgba(${rgb},${0.3 + gl * 0.7})`;
+    ctx2d.lineWidth = (2 + f * (d.down ? 7 : 4) + sc * 7) * dpr;
     ctx2d.shadowColor = `rgba(${rgb},0.95)`;
-    ctx2d.shadowBlur = f * (d.down ? 34 : 22) * dpr;
+    ctx2d.shadowBlur = Math.max(f * (d.down ? 34 : 22), sc * 40) * dpr;
     ctx2d.beginPath(); ctx2d.arc(cx, cy, r, 0, Math.PI * 2); ctx2d.stroke();
     ctx2d.shadowBlur = 0;
     const ex = cx + Math.cos(ang) * r * 0.9, ey = cy + Math.sin(ang) * r * 0.9;
@@ -2845,8 +2988,21 @@
     const areaTop = sy + stripH * 2 + 14 * dpr, areaBot = h * 0.9;
     const r = Math.max(20, Math.min(w * 0.21, (areaBot - areaTop) * 0.4));
     const cy = (areaTop + areaBot) / 2 - 8 * dpr;
+    deckLayout[0] = { cx: w * 0.27, cy, r }; deckLayout[1] = { cx: w * 0.73, cy, r };
+    for (let i = 0; i < 2; i++) deckScratchTick(decks[i], i, now);
+    SK.last = now; SK.scratch *= 0.88;
     sxPlatter(w * 0.27, cy, r, now, "DECK 1", decks[0]);
     sxPlatter(w * 0.73, cy, r, now, "DECK 2", decks[1]);
+    const hot = Math.max(decks[0].scr, decks[1].scr);
+    if (hot > 0.2) { // reuse the shared scratch glitch toolkit
+      skTears(w, h, hot, 1 + Math.floor(hot * 3));
+      if (hot > 0.5) skScanlines(w, h, hot * 0.35);
+    }
+    if (!scratchEver && !decks[0].held && !decks[1].held) {
+      ctx2d.textAlign = "center"; ctx2d.font = `600 ${Math.max(9, 10 * dpr)}px -apple-system, sans-serif`;
+      ctx2d.fillStyle = "rgba(255,255,255,0.32)";
+      ctx2d.fillText("DRAG A PLATTER TO SCRATCH", w / 2, Math.min(h - 14 * dpr, cy + r + 10 * dpr + Math.max(8 * dpr, r * 0.13) + 22 * dpr));
+    }
   }
   let wvSeenPulse = 0;
   let wvSeenBoom = 0;
@@ -4602,6 +4758,7 @@
     // Lighto 2.0: route the canvas visual through the active mode.
     // Analysis (kick/bass/energy/beat/meters) above stays identical.
     const vm = currentMode();
+    if (vm !== "decks" && (scratchHeld || decks[0].offAng || decks[1].offAng)) { scratchReleaseAll(); for (const d of decks) { d.offAng = 0; d.offVel = 0; d.scr = 0; } for (let i = 0; i < 2; i++) scrVoice(i, 0, false); }
     if (SPACE_MODES[vm]) {
       energyLive = energy > 0.025;
       SPACE_MODES[vm](w, h, now, kick, bass, energy, sens);
@@ -4999,10 +5156,12 @@
   let swX = 0, swY = 0, swT = 0, swUsed = false;
   els.display.addEventListener("touchstart", (e) => {
     if (e.touches.length !== 1) { swT = 0; return; }
+    // v31: a finger on a Decks platter is a scratch, never a mode swipe
+    if (scratchHeld > 0 || deckHit(e.touches[0].clientX, e.touches[0].clientY) >= 0) { swT = 0; return; }
     swX = e.touches[0].clientX; swY = e.touches[0].clientY; swT = Date.now();
   }, { passive: true });
   els.display.addEventListener("touchend", (e) => {
-    if (!swT || modeMenuOpen) return;
+    if (!swT || modeMenuOpen || scratchHeld > 0) { if (scratchHeld > 0) swT = 0; return; }
     const t = e.changedTouches[0], dx = t.clientX - swX, dy = t.clientY - swY;
     if (Date.now() - swT < 700 && Math.abs(dx) > 50 && Math.abs(dy) < Math.abs(dx) * 0.6) {
       swUsed = true; setTimeout(() => (swUsed = false), 400);
@@ -5010,6 +5169,66 @@
     }
     swT = 0;
   }, { passive: true });
+
+  // v31: platter scratching (pointer events; one finger per deck)
+  els.canvas.addEventListener("pointerdown", (e) => {
+    const i = deckHit(e.clientX, e.clientY);
+    if (i < 0) return; // outside the platters: leave swipes/taps alone
+    const d = decks[i];
+    if (d.held) return;
+    e.preventDefault();
+    try { els.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    const p = deckPointAngle(e, i);
+    d.held = true; d.pid = e.pointerId; scratchHeld++; scratchEver = true;
+    d.lastAng = p.a; d.holdAng = d.view; d.scrVel = 0; d.scrDir = 0; d.lastMoveT = performance.now(); d.vt = performance.now();
+    swT = 0;
+    scrEnsureAudio();
+  });
+  function scratchMove(e) {
+    for (let i = 0; i < 2; i++) {
+      const d = decks[i];
+      if (!d.held || d.pid !== e.pointerId) continue;
+      const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
+      const list = evs.length ? evs : [e];
+      for (const ev of list) {
+        const p = deckPointAngle(ev, i);
+        if (p.dist < 0.1) continue; // too close to the spindle: angle is noise
+        const da = wrapPi(p.a - d.lastAng); d.lastAng = p.a;
+        if (!da) continue;
+        const now = performance.now(), dt = Math.max(0.004, (now - d.lastMoveT) / 1000);
+        d.lastMoveT = now;
+        d.holdAng += da;
+        const v = Math.max(-45, Math.min(45, da / dt));
+        const prev = d.scrVel;
+        d.scrVel = d.scrVel * 0.55 + v * 0.45;
+        if (Math.abs(prev) > 1.2 && Math.abs(v) > 1.2 && Math.sign(prev) !== Math.sign(v)) { d.scrKick = 1; d.scrFlip = 1; SK.dir = Math.sign(v); }
+      }
+      e.preventDefault();
+    }
+  }
+  els.canvas.addEventListener("pointermove", scratchMove);
+  const scratchUp = (e) => {
+    for (const d of decks) if (d.held && d.pid === e.pointerId) {
+      scratchReleaseDeck(d); swUsed = true; setTimeout(() => (swUsed = false), 400);
+    }
+    if (scrSnd.on) scrEnsureAudio();
+  };
+  els.canvas.addEventListener("pointerup", scratchUp);
+  els.canvas.addEventListener("pointercancel", scratchUp);
+  els.canvas.addEventListener("lostpointercapture", scratchUp);
+  // iOS only lets audio start from certain gestures: also (re)unlock on any tap/click when sound is on
+  ["touchend", "click"].forEach((ev) => document.addEventListener(ev, () => { if (scrSnd.on) scrEnsureAudio(); }, { passive: true }));
+  // Scratch-sound toggle chip (shown only in Decks mode)
+  (function () {
+    const host = document.getElementById("deckTools");
+    if (!host) return;
+    const b = document.createElement("button"); b.type = "button"; b.id = "scratchSndBtn";
+    b.title = "Synthesised vinyl scratch sound. Off by default: with the speaker on it can feed back into the mic.";
+    b.addEventListener("click", (e) => { e.stopPropagation(); setScratchSound(!scrSnd.on, true); });
+    b.addEventListener("touchend", (e) => e.stopPropagation(), { passive: true });
+    host.appendChild(b); syncDeckTools();
+  })();
+  window.lightoScratch = { sound: () => scrSnd.on, setSound: (v) => setScratchSound(v, true), held: () => scratchHeld, deck: (i) => ({ view: decks[i].view, held: decks[i].held, off: decks[i].offAng, scr: decks[i].scr, vel: decks[i].scrVel }), layout: () => deckLayout.map((l) => l && Object.assign({}, l)), audio: () => ({ state: scrSnd.ctx && scrSnd.ctx.state, voices: scrSnd.voices.length, gains: scrSnd.voices.map((v) => v.g.gain.value) }) };
   document.addEventListener("click", (e) => {
     if (!themeSheetOpen) return;
     if (e.target.closest("#themeSheet") || e.target.closest("#colorsBtn")) return;
@@ -5052,7 +5271,7 @@
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=30", { updateViaCache: "none" }).catch(() => {});
+      navigator.serviceWorker.register("./sw.js?v=31", { updateViaCache: "none" }).catch(() => {});
     });
   }
 

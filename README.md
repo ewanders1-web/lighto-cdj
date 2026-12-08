@@ -66,3 +66,7 @@ manifest.webmanifest / sw.js / icons/
 ## Privacy
 
 Audio stays on-device. Nothing is uploaded.
+
+## v31 — Scratch the Decks platters
+In **Decks** mode, touch a platter to grab it and drag around its centre: it follows your finger forward and backward (angular delta), the other deck keeps spinning, and when you let go a motor-style spring eases it back to the beat spin. Two fingers = both decks at once. Scratch speed and direction changes drive the scratch visuals (magenta glow, wake, glitch tears). Touches outside the platters still swipe modes / use the buttons.
+Optional **Scratch sound** chip (Decks mode only, off by default, saved as `lighto-scratch-sound`): synthesised vinyl noise whose pitch and volume follow drag speed. It plays on its own AudioContext (mic analyser untouched) and can leak into the mic if the speaker is loud.
