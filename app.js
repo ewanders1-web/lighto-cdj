@@ -243,6 +243,7 @@
     { id: "vertical", name: "Vertical" },
     { id: "stems", name: "Stems" },
     { id: "decks", name: "Decks" },
+    { id: "deckspads", name: "Decks + Pads" },
     { id: "scratchglitch", name: "Scratch Glitch" },
     { id: "scratchplatter", name: "Scratch Platter" },
     { id: "vhs", name: "VHS Glitch" },
@@ -2626,6 +2627,7 @@
   const SCR_KEY = "lighto-scratch-sound";
   const MOTOR_VEL = 3.5; // rad/s, nominal platter speed used for release momentum
   const deckLayout = [null, null];
+  const isDeckMode = (m) => (m || currentMode()) === "decks" || (m || currentMode()) === "deckspads";
   let scratchHeld = 0, scratchEver = false;
   const wrapPi = (a) => { while (a > Math.PI) a -= Math.PI * 2; while (a < -Math.PI) a += Math.PI * 2; return a; };
   const scrSnd = { on: false, ctx: null, master: null, voices: [], buf: null };
@@ -2687,12 +2689,12 @@
   function syncDeckTools() {
     const el = document.getElementById("deckTools");
     if (!el) return;
-    el.hidden = currentMode() !== "decks";
+    el.hidden = !isDeckMode();
     const b = el.querySelector("button");
     if (b) { b.textContent = "Scratch sound: " + (scrSnd.on ? "On" : "Off"); b.classList.toggle("on", scrSnd.on); b.setAttribute("aria-pressed", String(scrSnd.on)); }
   }
   function syncDeckTouch() {
-    els.canvas.classList.toggle("decks-touch", currentMode() === "decks");
+    els.canvas.classList.toggle("decks-touch", isDeckMode());
     syncDeckTools();
   }
 
@@ -2731,7 +2733,7 @@
   }
   function scratchReleaseAll() { for (const d of decks) scratchReleaseDeck(d); }
   function deckHit(clientX, clientY) {
-    if (currentMode() !== "decks" || !running) return -1;
+    if (!isDeckMode() || !running) return -1;
     const rect = els.canvas.getBoundingClientRect();
     const x = (clientX - rect.left) * (els.canvas.width / rect.width), y = (clientY - rect.top) * (els.canvas.height / rect.height);
     for (let i = 0; i < 2; i++) {
@@ -2745,6 +2747,177 @@
     const x = (e.clientX - rect.left) * (els.canvas.width / rect.width), y = (e.clientY - rect.top) * (els.canvas.height / rect.height);
     return { a: Math.atan2(y - L.cy, x - L.cx), dist: Math.hypot(x - L.cx, y - L.cy) / L.r };
   }
+
+
+  // ---- v32: Decks + Pads (two tap pads; corner flashes + sparks). Pads are user input only. ----
+  const PAD_RGB = ["255,70,210", "0,225,255"]; // deck 1 magenta, deck 2 cyan
+  const padLayout = [null, null];
+  const padSt = [0, 1].map(() => ({ flash: 0, taps: 0, lastTap: -1e9, down: new Set(), combo: 0 }));
+  const cornerGlow = [0, 0]; // [left side: top-left + bottom-left, right side]
+  const SPARK_MAX = 360;
+  let sparks = [];
+  let padsKey = "";
+
+  function domRectInCanvas(id) {
+    const el = document.getElementById(id);
+    if (!el || el.hidden) return null;
+    const r = el.getBoundingClientRect(), c = els.canvas.getBoundingClientRect();
+    if (!r.width || !c.width) return null;
+    const kx = els.canvas.width / c.width, ky = els.canvas.height / c.height;
+    return { l: (r.left - c.left) * kx, t: (r.top - c.top) * ky, r: (r.right - c.left) * kx, b: (r.bottom - c.top) * ky };
+  }
+  function padsCompute(w, h) {
+    const L = deckLayout[0]; if (!L) return;
+    const key = [w, h, L.cx, L.cy, L.r, dpr].join(",");
+    if (key === padsKey && padLayout[0]) return; // layout only changes on resize
+    padsKey = key;
+    const chip = domRectInCanvas("deckTools");
+    const chipTop = chip ? chip.t : h - 56 * dpr;
+    const padsBottom = L.cy + L.r + 10 * dpr + Math.max(8 * dpr, L.r * 0.13);
+    const land = chipTop - padsBottom < 70 * dpr; // landscape: no band under the platters
+    if (!land) {
+      // portrait: band between the beat pads under the platters and the Scratch Sound chip
+      const top = padsBottom + 14 * dpr, bot = chipTop - 12 * dpr;
+      const ph = Math.max(40 * dpr, Math.min(bot - top, h * 0.16));
+      const y = top + Math.max(0, (bot - top - ph) / 2);
+      const mx = w * 0.045, gap = w * 0.035, pw = (w - mx * 2 - gap) / 2;
+      padLayout[0] = { x: mx, y, w: pw, h: ph };
+      padLayout[1] = { x: mx + pw + gap, y, w: pw, h: ph };
+    } else {
+      // landscape: empty side columns outside the platters
+      const R = deckLayout[1];
+      const mx = w * 0.02, gap = 14 * dpr;
+      const lx1 = L.cx - L.r - gap, rx0 = R.cx + R.r + gap;
+      const pw = Math.min(lx1 - mx, w - mx - rx0);
+      const top = L.cy - L.r * 0.95, bot = Math.min(h - 10 * dpr, padsBottom);
+      padLayout[0] = { x: lx1 - pw, y: top, w: pw, h: bot - top };
+      padLayout[1] = { x: rx0, y: top, w: pw, h: bot - top };
+    }
+  }
+  function roundRect(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx2d.beginPath(); ctx2d.moveTo(x + r, y); ctx2d.arcTo(x + w, y, x + w, y + h, r); ctx2d.arcTo(x + w, y + h, x, y + h, r);
+    ctx2d.arcTo(x, y + h, x, y, r); ctx2d.arcTo(x, y, x + w, y, r); ctx2d.closePath();
+  }
+  function spark(x, y, ang, spd, rgb, size, life) {
+    if (sparks.length >= SPARK_MAX) sparks.shift();
+    sparks.push({ x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, rgb, s: size, life, max: life });
+  }
+  function padTap(i, strength) {
+    const now = performance.now(), p = padSt[i], rgb = PAD_RGB[i];
+    p.combo = now - p.lastTap < 420 ? Math.min(6, p.combo + 1) : 0;
+    p.lastTap = now; p.taps++;
+    const k = Math.min(1.8, 0.75 + strength * 0.45 + p.combo * 0.16);
+    p.flash = 1; cornerGlow[i] = Math.min(1.3, Math.max(cornerGlow[i], 0.85 + k * 0.25));
+    const P = padLayout[i], w = els.canvas.width, h = els.canvas.height;
+    if (P) { // burst from the pad
+      const n = Math.round(16 * k), cx = P.x + P.w / 2, cy = P.y + P.h / 2;
+      for (let q = 0; q < n; q++) {
+        const a = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.5;
+        spark(cx + (Math.random() - 0.5) * P.w * 0.6, cy + (Math.random() - 0.5) * P.h * 0.4, a, (140 + Math.random() * 420) * dpr * (0.7 + k * 0.3), Math.random() < 0.25 ? "255,255,255" : rgb, (1.2 + Math.random() * 2.2) * dpr, 420 + Math.random() * 420);
+      }
+    }
+    const n2 = Math.round(10 * k), x0 = i === 0 ? 0 : w; // bursts from the two lit corners, flying inward
+    for (const y0 of [0, h]) for (let q = 0; q < n2; q++) {
+      const base = Math.atan2(h / 2 - y0, w / 2 - x0);
+      const a = base + (Math.random() - 0.5) * 1.3;
+      spark(x0, y0, a, (180 + Math.random() * 520) * dpr * (0.7 + k * 0.3), Math.random() < 0.3 ? "255,255,255" : rgb, (1.2 + Math.random() * 2.4) * dpr, 450 + Math.random() * 400);
+    }
+  }
+  const cornerSprites = [null, null];
+  function cornerSprite(i) {
+    if (cornerSprites[i]) return cornerSprites[i];
+    const c = document.createElement("canvas"); c.width = 128; c.height = 256;
+    const g2 = c.getContext("2d"), rgb = PAD_RGB[i];
+    const g = g2.createRadialGradient(0, 128, 0, 0, 128, 128);
+    g.addColorStop(0, "rgba(255,255,255,0.8)");
+    g.addColorStop(0.18, `rgba(${rgb},0.8)`);
+    g.addColorStop(0.55, `rgba(${rgb},0.28)`);
+    g.addColorStop(1, `rgba(${rgb},0)`);
+    g2.fillStyle = g; g2.fillRect(0, 0, 128, 256);
+    cornerSprites[i] = c; return c;
+  }
+  let sparksLast = 0;
+  function drawPadsLayer(w, h, now) {
+    padsCompute(w, h);
+    const dt = Math.min(50, sparksLast ? now - sparksLast : 16.7) / 1000; sparksLast = now;
+    const decay = Math.exp(-dt / 0.2); // ~0.6 s to fade out from 1
+    for (let i = 0; i < 2; i++) {
+      const p = padSt[i];
+      p.flash = p.down.size ? Math.max(p.flash * decay, 0.85) : p.flash * decay;
+      if (p.flash < 0.01) p.flash = 0;
+      cornerGlow[i] *= Math.exp(-dt / 0.21);
+      if (cornerGlow[i] < 0.01) cornerGlow[i] = 0;
+    }
+    ctx2d.save(); ctx2d.globalCompositeOperation = "lighter";
+    // corner glows (pre-rendered sprite, scaled + faded)
+    for (let i = 0; i < 2; i++) {
+      const g0 = Math.min(1, cornerGlow[i]); if (g0 <= 0) continue;
+      const spr = cornerSprite(i);
+      const R = Math.max(w, h) * (0.2 + g0 * 0.14);
+      ctx2d.globalAlpha = g0;
+      if (i === 1) { ctx2d.save(); ctx2d.translate(w, 0); ctx2d.scale(-1, 1); }
+      ctx2d.drawImage(spr, 0, -R, R, R * 2);
+      ctx2d.drawImage(spr, 0, h - R, R, R * 2);
+      if (i === 1) ctx2d.restore();
+      ctx2d.globalAlpha = 1;
+    }
+    // pads
+    for (let i = 0; i < 2; i++) {
+      const P = padLayout[i]; if (!P) continue;
+      const rgb = PAD_RGB[i], f = padSt[i].flash, beat = decks[i].flash * 0.18; // faint optional mic-beat glow
+      const lit = Math.min(1, Math.max(f, beat));
+      roundRect(P.x, P.y, P.w, P.h, 16 * dpr);
+      const bg = ctx2d.createLinearGradient(0, P.y, 0, P.y + P.h);
+      bg.addColorStop(0, `rgba(${rgb},${0.1 + lit * 0.75})`); bg.addColorStop(1, `rgba(${rgb},${0.04 + lit * 0.45})`);
+      ctx2d.fillStyle = bg; ctx2d.fill();
+      if (f > 0.05) { ctx2d.fillStyle = `rgba(255,255,255,${f * 0.45})`; ctx2d.fill(); }
+      ctx2d.lineWidth = (7 + f * 16) * dpr; ctx2d.strokeStyle = `rgba(${rgb},${0.1 + f * 0.3})`; ctx2d.stroke();
+      ctx2d.lineWidth = (2 + f * 4) * dpr; ctx2d.strokeStyle = `rgba(${rgb},${0.55 + lit * 0.45})`; ctx2d.stroke();
+      ctx2d.strokeStyle = `rgba(255,255,255,${0.08 + f * 0.3})`; ctx2d.lineWidth = dpr;
+      for (let q = 1; q < 4; q++) { const x = P.x + (P.w * q) / 4; ctx2d.beginPath(); ctx2d.moveTo(x, P.y + 6 * dpr); ctx2d.lineTo(x, P.y + P.h - 6 * dpr); ctx2d.stroke(); }
+      ctx2d.beginPath(); ctx2d.moveTo(P.x + 6 * dpr, P.y + P.h / 2); ctx2d.lineTo(P.x + P.w - 6 * dpr, P.y + P.h / 2); ctx2d.stroke();
+      ctx2d.textAlign = "center"; ctx2d.textBaseline = "middle";
+      ctx2d.font = `800 ${Math.max(11, Math.min(P.h * 0.26, 20 * dpr))}px -apple-system, sans-serif`;
+      ctx2d.fillStyle = f > 0.3 ? "#fff" : `rgba(${rgb},0.95)`;
+      ctx2d.fillText("PAD " + (i + 1), P.x + P.w / 2, P.y + P.h / 2);
+      ctx2d.textBaseline = "alphabetic";
+    }
+    // sparks: gravity + fade + short trail, batched into a few paths bucketed by colour/alpha/width
+    const grav = 900 * dpr, drag = Math.exp(-dt * 1.6);
+    ctx2d.lineCap = "round";
+    const keep = [], buckets = new Map();
+    const bucket = (key, style, lw) => { let bk = buckets.get(key); if (!bk) { bk = { style, lw, segs: [] }; buckets.set(key, bk); } return bk; };
+    for (const s of sparks) {
+      s.life -= dt * 1000; if (s.life <= 0) continue;
+      s.vy += grav * dt; s.vx *= drag; s.vy *= drag;
+      const px = s.x, py = s.y; s.x += s.vx * dt; s.y += s.vy * dt;
+      const a = Math.max(0, s.life / s.max), aa = a * a;
+      const ab = Math.round(aa * 6), wb = s.s > 2.6 * dpr ? 1 : 0;
+      bucket(s.rgb + ab + "w" + wb, `rgba(${s.rgb},${(0.85 * ab / 6).toFixed(2)})`, (wb ? 3.6 : 2.2) * dpr * (0.55 + a * 0.5)).segs.push(px - s.vx * dt * 2.2, py - s.vy * dt * 2.2, s.x, s.y);
+      if (a > 0.55) { const hb = Math.round((a - 0.55) * 1.6 * 4); bucket("head" + hb, `rgba(255,255,255,${(hb / 4).toFixed(2)})`, 0).segs.push(s.x, s.y, s.s * 0.5); }
+      keep.push(s);
+    }
+    for (const bk of buckets.values()) {
+      ctx2d.beginPath();
+      if (bk.lw === 0) { ctx2d.fillStyle = bk.style; for (let q = 0; q < bk.segs.length; q += 3) { ctx2d.moveTo(bk.segs[q] + bk.segs[q + 2], bk.segs[q + 1]); ctx2d.arc(bk.segs[q], bk.segs[q + 1], bk.segs[q + 2], 0, Math.PI * 2); } ctx2d.fill(); }
+      else { ctx2d.strokeStyle = bk.style; ctx2d.lineWidth = bk.lw; for (let q = 0; q < bk.segs.length; q += 4) { ctx2d.moveTo(bk.segs[q], bk.segs[q + 1]); ctx2d.lineTo(bk.segs[q + 2], bk.segs[q + 3]); } ctx2d.stroke(); }
+    }
+    sparks = keep;
+    ctx2d.restore();
+  }
+  function padHit(clientX, clientY) {
+    if (currentMode() !== "deckspads" || !running) return -1;
+    const rect = els.canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) * (els.canvas.width / rect.width), y = (clientY - rect.top) * (els.canvas.height / rect.height);
+    for (let i = 0; i < 2; i++) {
+      const P = padLayout[i]; if (!P) continue;
+      const m = 6 * dpr;
+      if (x >= P.x - m && x <= P.x + P.w + m && y >= P.y - m && y <= P.y + P.h + m) return i;
+    }
+    return -1;
+  }
+  const padPointers = new Map();
 
   function vivid(r, g, b, boost) {
     const mx = Math.max(r, g, b, 1), mn = Math.min(r, g, b);
@@ -2998,7 +3171,8 @@
       skTears(w, h, hot, 1 + Math.floor(hot * 3));
       if (hot > 0.5) skScanlines(w, h, hot * 0.35);
     }
-    if (!scratchEver && !decks[0].held && !decks[1].held) {
+    if (currentMode() === "deckspads") drawPadsLayer(w, h, now);
+    else if (!scratchEver && !decks[0].held && !decks[1].held) {
       ctx2d.textAlign = "center"; ctx2d.font = `600 ${Math.max(9, 10 * dpr)}px -apple-system, sans-serif`;
       ctx2d.fillStyle = "rgba(255,255,255,0.32)";
       ctx2d.fillText("DRAG A PLATTER TO SCRATCH", w / 2, Math.min(h - 14 * dpr, cy + r + 10 * dpr + Math.max(8 * dpr, r * 0.13) + 22 * dpr));
@@ -4758,7 +4932,7 @@
     // Lighto 2.0: route the canvas visual through the active mode.
     // Analysis (kick/bass/energy/beat/meters) above stays identical.
     const vm = currentMode();
-    if (vm !== "decks" && (scratchHeld || decks[0].offAng || decks[1].offAng)) { scratchReleaseAll(); for (const d of decks) { d.offAng = 0; d.offVel = 0; d.scr = 0; } for (let i = 0; i < 2; i++) scrVoice(i, 0, false); }
+    if (!isDeckMode(vm) && (scratchHeld || decks[0].offAng || decks[1].offAng)) { scratchReleaseAll(); for (const d of decks) { d.offAng = 0; d.offVel = 0; d.scr = 0; } for (let i = 0; i < 2; i++) scrVoice(i, 0, false); }
     if (SPACE_MODES[vm]) {
       energyLive = energy > 0.025;
       SPACE_MODES[vm](w, h, now, kick, bass, energy, sens);
@@ -4785,7 +4959,7 @@
       drawNodesMode(w, h, now, kick, bass, energy);
     } else if (vm === "sonar") {
       drawSonarMode(w, h, now, kick, bass, energy);
-    } else if (vm === "vertical" || vm === "stems" || vm === "decks") {
+    } else if (vm === "vertical" || vm === "stems" || isDeckMode(vm)) {
       sampleAndPushWave(kick, bass, energy, sens, now);
       if (vm === "vertical") drawVerticalMode(w, h, now);
       else if (vm === "stems") drawStemsMode(w, h, now);
@@ -5157,7 +5331,7 @@
   els.display.addEventListener("touchstart", (e) => {
     if (e.touches.length !== 1) { swT = 0; return; }
     // v31: a finger on a Decks platter is a scratch, never a mode swipe
-    if (scratchHeld > 0 || deckHit(e.touches[0].clientX, e.touches[0].clientY) >= 0) { swT = 0; return; }
+    if (scratchHeld > 0 || deckHit(e.touches[0].clientX, e.touches[0].clientY) >= 0 || padHit(e.touches[0].clientX, e.touches[0].clientY) >= 0) { swT = 0; return; }
     swX = e.touches[0].clientX; swY = e.touches[0].clientY; swT = Date.now();
   }, { passive: true });
   els.display.addEventListener("touchend", (e) => {
@@ -5172,6 +5346,15 @@
 
   // v31: platter scratching (pointer events; one finger per deck)
   els.canvas.addEventListener("pointerdown", (e) => {
+    const pi = padHit(e.clientX, e.clientY);
+    if (pi >= 0) { // immediate response on pointerdown
+      e.preventDefault();
+      padPointers.set(e.pointerId, pi); padSt[pi].down.add(e.pointerId);
+      const pr = e.pressure > 0 && e.pressure !== 0.5 ? Math.min(1, e.pressure * 1.4) : 0.5;
+      padTap(pi, pr);
+      swT = 0;
+      return;
+    }
     const i = deckHit(e.clientX, e.clientY);
     if (i < 0) return; // outside the platters: leave swipes/taps alone
     const d = decks[i];
@@ -5207,6 +5390,13 @@
     }
   }
   els.canvas.addEventListener("pointermove", scratchMove);
+  const padUp = (e) => {
+    if (!padPointers.has(e.pointerId)) return;
+    const pi = padPointers.get(e.pointerId); padPointers.delete(e.pointerId); padSt[pi].down.delete(e.pointerId);
+    swUsed = true; setTimeout(() => (swUsed = false), 400);
+  };
+  els.canvas.addEventListener("pointerup", padUp);
+  els.canvas.addEventListener("pointercancel", padUp);
   const scratchUp = (e) => {
     for (const d of decks) if (d.held && d.pid === e.pointerId) {
       scratchReleaseDeck(d); swUsed = true; setTimeout(() => (swUsed = false), 400);
@@ -5228,6 +5418,7 @@
     b.addEventListener("touchend", (e) => e.stopPropagation(), { passive: true });
     host.appendChild(b); syncDeckTools();
   })();
+  window.lightoPads = { layout: () => padLayout.map((l) => l && Object.assign({}, l)), state: () => padSt.map((p, i) => ({ flash: p.flash, taps: p.taps, combo: p.combo, down: p.down.size, corner: cornerGlow[i] })), sparks: () => sparks.length };
   window.lightoScratch = { sound: () => scrSnd.on, setSound: (v) => setScratchSound(v, true), held: () => scratchHeld, deck: (i) => ({ view: decks[i].view, held: decks[i].held, off: decks[i].offAng, scr: decks[i].scr, vel: decks[i].scrVel }), layout: () => deckLayout.map((l) => l && Object.assign({}, l)), audio: () => ({ state: scrSnd.ctx && scrSnd.ctx.state, voices: scrSnd.voices.length, gains: scrSnd.voices.map((v) => v.g.gain.value) }) };
   document.addEventListener("click", (e) => {
     if (!themeSheetOpen) return;
@@ -5271,7 +5462,7 @@
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=31", { updateViaCache: "none" }).catch(() => {});
+      navigator.serviceWorker.register("./sw.js?v=32", { updateViaCache: "none" }).catch(() => {});
     });
   }
 
