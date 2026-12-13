@@ -618,6 +618,8 @@
     clearTimeout(partyTimer);
     if (!running || partyMode) return;
     partyTimer = window.setTimeout(() => {
+      // v33: never re-layout the screen under a finger (a platter/pad being held would jump)
+      if (typeof touchBusy === "function" && touchBusy()) { schedulePartyHide(); return; }
       if (running) setParty(true);
     }, PARTY_HIDE_MS);
   }
@@ -2561,7 +2563,7 @@
   function wvAt(i) { return (wvWrite - 1 - i + WV_COLS * 2) % WV_COLS; }
 
   // ---- v23: Decks beat clock (per-deck onset detectors, phase-locked) ----
-  function mkDeck() { return { held: false, pid: null, holdAng: 0, offAng: 0, offVel: 0, view: 0, vt: 0, scrVel: 0, scr: 0, scrDir: 0, scrKick: 0, lastAng: 0, lastMoveT: 0, scrFlip: 0, beats: [], count: 0, intervals: [], interval: 500, lastT: 0, flash: 0, down: false, angFrom: 0, angTo: 0, stepT: 0, avg: 0, prev: 0, seenMain: 0 }; }
+  function mkDeck() { return { held: false, cap: false, lx: 0, ly: 0, lastTs: 0, pid: null, holdAng: 0, offAng: 0, offVel: 0, view: 0, vt: 0, scrVel: 0, scr: 0, scrDir: 0, scrKick: 0, lastAng: 0, lastMoveT: 0, scrFlip: 0, beats: [], count: 0, intervals: [], interval: 500, lastT: 0, flash: 0, down: false, angFrom: 0, angTo: 0, stepT: 0, avg: 0, prev: 0, seenMain: 0 }; }
   const decks = [mkDeck(), mkDeck()];
   function deckBeat(d, now) {
     if (d.lastT > 0) {
@@ -2694,12 +2696,13 @@
     if (b) { b.textContent = "Scratch sound: " + (scrSnd.on ? "On" : "Off"); b.classList.toggle("on", scrSnd.on); b.setAttribute("aria-pressed", String(scrSnd.on)); }
   }
   function syncDeckTouch() {
-    els.canvas.classList.toggle("decks-touch", isDeckMode());
+    els.canvas.classList.toggle("decks-touch", isDeckMode() || currentMode() === "scratchplatter");
     syncDeckTools();
   }
 
   // Advance one deck's displayed angle: follow the finger while held, spring back after.
   function deckScratchTick(d, i, now) {
+    if (d.held && d.cap && els.canvas.hasPointerCapture && !els.canvas.hasPointerCapture(d.pid)) scratchReleaseDeck(d);
     const dt = Math.min(0.05, d.vt ? (now - d.vt) / 1000 : 0.016); d.vt = now;
     const motor = deckAngle(d, now);
     let flipped = false;
@@ -2729,7 +2732,7 @@
     if (!d.held) return;
     d.held = false; d.pid = null; scratchHeld = Math.max(0, scratchHeld - 1);
     d.offAng = wrapPi(d.offAng); // same visual position, shortest way home
-    d.offVel = Math.max(-40, Math.min(40, d.scrVel)) - MOTOR_VEL;
+    d.offVel = Math.max(-14, Math.min(14, d.scrVel)) - MOTOR_VEL;
   }
   function scratchReleaseAll() { for (const d of decks) scratchReleaseDeck(d); }
   function deckHit(clientX, clientY) {
@@ -2750,7 +2753,48 @@
 
 
   // ---- v32: Decks + Pads (two tap pads; corner flashes + sparks). Pads are user input only. ----
-  const PAD_RGB = ["255,70,210", "0,225,255"]; // deck 1 magenta, deck 2 cyan
+  const PAD_PALETTE = [
+    { n: "Magenta", rgb: "255,70,210" }, { n: "Cyan", rgb: "0,225,255" }, { n: "Gold", rgb: "255,176,0" }, { n: "Acid Green", rgb: "150,255,20" },
+    { n: "Violet", rgb: "150,90,255" }, { n: "Hot Red", rgb: "255,45,60" }, { n: "Ice White", rgb: "225,240,255" }, { n: "Rainbow", rgb: null },
+  ];
+  const PAD_KEY = "lighto-pad-colors";
+  const padColorIdx = [0, 1]; // deck 1 magenta, deck 2 cyan by default
+  try {
+    const sv = JSON.parse(localStorage.getItem(PAD_KEY) || "null");
+    if (Array.isArray(sv)) for (let i = 0; i < 2; i++) if (Number.isInteger(sv[i]) && sv[i] >= 0 && sv[i] < PAD_PALETTE.length) padColorIdx[i] = sv[i];
+  } catch (_) {}
+  function hueRgb(hue) { // s=1, l=0.55
+    const a = 0.45 * 1, k = (n) => (n + hue / 30) % 12, f = (n) => 0.55 - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return Math.round(f(0) * 255) + "," + Math.round(f(8) * 255) + "," + Math.round(f(4) * 255);
+  }
+  function padRgb(i, perSpark) {
+    const c = PAD_PALETTE[padColorIdx[i]];
+    if (c.rgb) return c.rgb;
+    return hueRgb(perSpark ? Math.floor(Math.random() * 12) * 30 : (Math.floor(performance.now() / 45) * 10) % 360);
+  }
+  function cyclePadColor(i) {
+    padColorIdx[i] = (padColorIdx[i] + 1) % PAD_PALETTE.length;
+    try { localStorage.setItem(PAD_KEY, JSON.stringify(padColorIdx)); } catch (_) {}
+    toastLabel("PAD " + (i + 1) + ": " + PAD_PALETTE[padColorIdx[i]].n.toUpperCase());
+  }
+  let toastTimer2 = 0;
+  function toastLabel(t) {
+    if (!els.modeToast) return;
+    els.modeToast.textContent = t; els.modeToast.classList.add("show");
+    window.clearTimeout(modeToastTimer); window.clearTimeout(toastTimer2);
+    toastTimer2 = window.setTimeout(() => els.modeToast.classList.remove("show"), 1500);
+  }
+  // ---- v33: top waveform patterns (Decks + Pads only) ----
+  const WAVE_PATS = ["Classic Bars", "RGB 3-Band", "Neon Ribbon", "LED Blocks", "Peak Trail"];
+  const WAVE_KEY = "lighto-wave-pattern";
+  let wavePat = 0;
+  try { const v = parseInt(localStorage.getItem(WAVE_KEY), 10); if (v >= 0 && v < WAVE_PATS.length) wavePat = v; } catch (_) {}
+  const stripRect = { x: 0, y: 0, w: 0, h: 0 };
+  function cycleWavePat() {
+    wavePat = (wavePat + 1) % WAVE_PATS.length;
+    try { localStorage.setItem(WAVE_KEY, String(wavePat)); } catch (_) {}
+    toastLabel("WAVE: " + WAVE_PATS[wavePat].toUpperCase());
+  }
   const padLayout = [null, null];
   const padSt = [0, 1].map(() => ({ flash: 0, taps: 0, lastTap: -1e9, down: new Set(), combo: 0 }));
   const cornerGlow = [0, 0]; // [left side: top-left + bottom-left, right side]
@@ -2804,7 +2848,7 @@
     sparks.push({ x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, rgb, s: size, life, max: life });
   }
   function padTap(i, strength) {
-    const now = performance.now(), p = padSt[i], rgb = PAD_RGB[i];
+    const now = performance.now(), p = padSt[i];
     p.combo = now - p.lastTap < 420 ? Math.min(6, p.combo + 1) : 0;
     p.lastTap = now; p.taps++;
     const k = Math.min(1.8, 0.75 + strength * 0.45 + p.combo * 0.16);
@@ -2814,28 +2858,28 @@
       const n = Math.round(16 * k), cx = P.x + P.w / 2, cy = P.y + P.h / 2;
       for (let q = 0; q < n; q++) {
         const a = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.5;
-        spark(cx + (Math.random() - 0.5) * P.w * 0.6, cy + (Math.random() - 0.5) * P.h * 0.4, a, (140 + Math.random() * 420) * dpr * (0.7 + k * 0.3), Math.random() < 0.25 ? "255,255,255" : rgb, (1.2 + Math.random() * 2.2) * dpr, 420 + Math.random() * 420);
+        spark(cx + (Math.random() - 0.5) * P.w * 0.6, cy + (Math.random() - 0.5) * P.h * 0.4, a, (140 + Math.random() * 420) * dpr * (0.7 + k * 0.3), Math.random() < 0.25 ? "255,255,255" : padRgb(i, true), (1.2 + Math.random() * 2.2) * dpr, 420 + Math.random() * 420);
       }
     }
     const n2 = Math.round(10 * k), x0 = i === 0 ? 0 : w; // bursts from the two lit corners, flying inward
     for (const y0 of [0, h]) for (let q = 0; q < n2; q++) {
       const base = Math.atan2(h / 2 - y0, w / 2 - x0);
       const a = base + (Math.random() - 0.5) * 1.3;
-      spark(x0, y0, a, (180 + Math.random() * 520) * dpr * (0.7 + k * 0.3), Math.random() < 0.3 ? "255,255,255" : rgb, (1.2 + Math.random() * 2.4) * dpr, 450 + Math.random() * 400);
+      spark(x0, y0, a, (180 + Math.random() * 520) * dpr * (0.7 + k * 0.3), Math.random() < 0.3 ? "255,255,255" : padRgb(i, true), (1.2 + Math.random() * 2.4) * dpr, 450 + Math.random() * 400);
     }
   }
-  const cornerSprites = [null, null];
-  function cornerSprite(i) {
-    if (cornerSprites[i]) return cornerSprites[i];
+  const cornerSprites = new Map();
+  function cornerSprite(rgb) {
+    if (cornerSprites.has(rgb)) return cornerSprites.get(rgb);
     const c = document.createElement("canvas"); c.width = 128; c.height = 256;
-    const g2 = c.getContext("2d"), rgb = PAD_RGB[i];
+    const g2 = c.getContext("2d");
     const g = g2.createRadialGradient(0, 128, 0, 0, 128, 128);
     g.addColorStop(0, "rgba(255,255,255,0.8)");
     g.addColorStop(0.18, `rgba(${rgb},0.8)`);
     g.addColorStop(0.55, `rgba(${rgb},0.28)`);
     g.addColorStop(1, `rgba(${rgb},0)`);
     g2.fillStyle = g; g2.fillRect(0, 0, 128, 256);
-    cornerSprites[i] = c; return c;
+    cornerSprites.set(rgb, c); return c;
   }
   let sparksLast = 0;
   function drawPadsLayer(w, h, now) {
@@ -2853,7 +2897,7 @@
     // corner glows (pre-rendered sprite, scaled + faded)
     for (let i = 0; i < 2; i++) {
       const g0 = Math.min(1, cornerGlow[i]); if (g0 <= 0) continue;
-      const spr = cornerSprite(i);
+      const spr = cornerSprite(padRgb(i));
       const R = Math.max(w, h) * (0.2 + g0 * 0.14);
       ctx2d.globalAlpha = g0;
       if (i === 1) { ctx2d.save(); ctx2d.translate(w, 0); ctx2d.scale(-1, 1); }
@@ -2865,7 +2909,7 @@
     // pads
     for (let i = 0; i < 2; i++) {
       const P = padLayout[i]; if (!P) continue;
-      const rgb = PAD_RGB[i], f = padSt[i].flash, beat = decks[i].flash * 0.18; // faint optional mic-beat glow
+      const rgb = padRgb(i), f = padSt[i].flash, beat = decks[i].flash * 0.18; // faint optional mic-beat glow
       const lit = Math.min(1, Math.max(f, beat));
       roundRect(P.x, P.y, P.w, P.h, 16 * dpr);
       const bg = ctx2d.createLinearGradient(0, P.y, 0, P.y + P.h);
@@ -2882,6 +2926,12 @@
       ctx2d.fillStyle = f > 0.3 ? "#fff" : `rgba(${rgb},0.95)`;
       ctx2d.fillText("PAD " + (i + 1), P.x + P.w / 2, P.y + P.h / 2);
       ctx2d.textBaseline = "alphabetic";
+      // colour-cycle dot (tap = next colour)
+      const dc = colorDot(i);
+      ctx2d.beginPath(); ctx2d.arc(dc.x, dc.y, dc.r + 4 * dpr, 0, Math.PI * 2); ctx2d.fillStyle = "rgba(0,0,0,0.55)"; ctx2d.fill();
+      ctx2d.beginPath(); ctx2d.arc(dc.x, dc.y, dc.r, 0, Math.PI * 2); ctx2d.fillStyle = `rgb(${rgb})`; ctx2d.fill();
+      ctx2d.lineWidth = 2 * dpr; ctx2d.strokeStyle = "rgba(255,255,255,0.9)"; ctx2d.stroke();
+      ctx2d.beginPath(); ctx2d.arc(dc.x, dc.y, dc.r + 5 * dpr, 0.2, Math.PI * 1.1); ctx2d.lineWidth = dpr; ctx2d.strokeStyle = "rgba(255,255,255,0.35)"; ctx2d.stroke();
     }
     // sparks: gravity + fade + short trail, batched into a few paths bucketed by colour/alpha/width
     const grav = 900 * dpr, drag = Math.exp(-dt * 1.6);
@@ -2906,6 +2956,26 @@
     sparks = keep;
     ctx2d.restore();
   }
+  function colorDot(i) { const P = padLayout[i]; return { x: P.x + 24 * dpr, y: P.y + P.h / 2, r: 9 * dpr }; }
+  function toCanvas(clientX, clientY) {
+    const rect = els.canvas.getBoundingClientRect();
+    return { x: (clientX - rect.left) * (els.canvas.width / rect.width), y: (clientY - rect.top) * (els.canvas.height / rect.height) };
+  }
+  function colorHit(clientX, clientY) { // comfortable ~48 css px touch zone around each dot
+    if (currentMode() !== "deckspads" || !running) return -1;
+    const q = toCanvas(clientX, clientY);
+    for (let i = 0; i < 2; i++) {
+      const P = padLayout[i]; if (!P) continue;
+      const dc = colorDot(i), hz = 24 * dpr;
+      if (Math.abs(q.x - dc.x) <= hz && Math.abs(q.y - dc.y) <= Math.max(hz, 0) && q.x >= P.x - 4 * dpr && q.y >= P.y - 4 * dpr && q.y <= P.y + P.h + 4 * dpr) return i;
+    }
+    return -1;
+  }
+  function waveHit(clientX, clientY) {
+    if (currentMode() !== "deckspads" || !running || !stripRect.w) return false;
+    const q = toCanvas(clientX, clientY);
+    return q.x >= stripRect.x && q.x <= stripRect.x + stripRect.w && q.y >= stripRect.y && q.y <= stripRect.y + stripRect.h;
+  }
   function padHit(clientX, clientY) {
     if (currentMode() !== "deckspads" || !running) return -1;
     const rect = els.canvas.getBoundingClientRect();
@@ -2929,6 +2999,58 @@
   }
 
   // Horizontal Serato spectral strip (used by Decks)
+  const altPk = new Float32Array(512);
+  function sxAltCols(sh, playX, mid, colPx, cols, which, pat) {
+    const H = sh * 0.48 * waveHeight, wc = Math.max(1, colPx - 0.3 * dpr);
+    const vOf = (j) => which === 0 ? Math.min(1, wvBass[j] * 0.8 + wvKick[j] * 0.45 + wvAmp[j] * 0.35) : Math.min(1, wvMid[j] * 0.65 + wvHigh[j] * 0.65 + wvAmp[j] * 0.25);
+    const xl = (i) => playX - (i + 1) * colPx, xr = (i) => playX + i * colPx;
+    if (pat === 1) { // RGB 3-band
+      const bands = [[0, "255,70,50", 1.0], [1, "50,255,130", 0.8], [2, "80,160,255", 0.6]];
+      for (const [k, rgb, sc] of bands) {
+        ctx2d.fillStyle = `rgba(${rgb},0.85)`;
+        for (let i = 0; i < cols; i++) {
+          const j = wvAt(i), val = Math.min(1, (k === 0 ? wvBass[j] * 1.1 + wvKick[j] * 0.3 : k === 1 ? wvMid[j] * 1.2 : wvHigh[j] * 1.4) * (0.5 + wvAmp[j]));
+          const hh = Math.max(0.5 * dpr, val * H * sc);
+          ctx2d.fillRect(xl(i), mid - hh, wc, hh * 2); ctx2d.fillRect(xr(i), mid - hh, wc, hh * 2);
+        }
+      }
+    } else if (pat === 2) { // neon ribbon (smoothed mirrored scope)
+      const n = Math.min(cols, 500), pts = altPk; // reuse buffer for amplitudes
+      for (let i = 0; i < n; i++) pts[i] = vOf(wvAt(i));
+      const sm = (i) => ((pts[Math.max(0, i - 1)] + pts[i] * 2 + pts[Math.min(n - 1, i + 1)]) / 4);
+      const col = which === 0 ? "255,120,60" : "60,210,255", col2 = which === 0 ? "255,60,160" : "150,90,255";
+      const trace = (sign) => {
+        ctx2d.beginPath();
+        for (let i = n - 1; i >= 0; i--) { const y = mid - sign * sm(i) * H, x = xl(i) + colPx / 2; if (i === n - 1) ctx2d.moveTo(x, y); else ctx2d.lineTo(x, y); }
+        for (let i = 0; i < n; i++) ctx2d.lineTo(xr(i) + colPx / 2, mid - sign * sm(i) * H);
+      };
+      for (const sign of [1, -1]) {
+        trace(sign); ctx2d.lineWidth = 7 * dpr; ctx2d.strokeStyle = `rgba(${col2},0.22)`; ctx2d.stroke();
+        trace(sign); ctx2d.lineWidth = 2 * dpr; ctx2d.strokeStyle = `rgba(${col},0.95)`; ctx2d.stroke();
+      }
+      ctx2d.fillStyle = `rgba(${col},0.07)`; ctx2d.fillRect(playX - n * colPx, mid - H * 0.04, n * colPx * 2, H * 0.08);
+    } else if (pat === 3) { // LED blocks
+      const step = 3, bw = Math.max(2 * dpr, colPx * step - dpr), segs = 8, segH = Math.max(2 * dpr, H / segs);
+      for (let i = 0; i < cols; i += step) {
+        let v = 0; for (let q = 0; q < step; q++) v = Math.max(v, vOf(wvAt(Math.min(cols - 1, i + q))));
+        const nSeg = Math.min(segs, Math.ceil(v * segs * 1.05));
+        for (let sg = 0; sg < nSeg; sg++) {
+          ctx2d.fillStyle = sg < 5 ? "rgba(60,255,120,0.9)" : sg < 7 ? "rgba(255,220,60,0.92)" : "rgba(255,60,60,0.95)";
+          const off = sg * segH + dpr, hh = segH - 1.5 * dpr;
+          for (const X of [playX - (i + step) * colPx, playX + i * colPx]) { ctx2d.fillRect(X, mid - off - hh, bw, hh); ctx2d.fillRect(X, mid + off, bw, hh); }
+        }
+      }
+    } else if (pat === 4) { // peak trail
+      const n = Math.min(cols, 500); let pk = 0;
+      for (let i = n - 1; i >= 0; i--) { pk = Math.max(vOf(wvAt(i)), pk - 0.03); altPk[i] = pk; }
+      const col = which === 0 ? "255,150,50" : "70,210,255";
+      ctx2d.strokeStyle = `rgba(${col},0.85)`; ctx2d.lineWidth = Math.max(1, dpr * 1.3); ctx2d.beginPath();
+      for (let i = 0; i < n; i++) { const a = vOf(wvAt(i)) * H, x1 = xl(i) + colPx / 2, x2 = xr(i) + colPx / 2; ctx2d.moveTo(x1, mid - a); ctx2d.lineTo(x1, mid + a); ctx2d.moveTo(x2, mid - a); ctx2d.lineTo(x2, mid + a); }
+      ctx2d.stroke();
+      ctx2d.fillStyle = "rgba(255,255,255,0.95)";
+      for (let i = 0; i < n; i += 1) { const y = altPk[i] * H, d = 2.2 * dpr; for (const X of [xl(i), xr(i)]) { ctx2d.fillRect(X, mid - y - d, wc, d); ctx2d.fillRect(X, mid + y, wc, d); } }
+    }
+  }
   function sxStrip(x0, y0, sw, sh, now, which) {
     ctx2d.fillStyle = "rgba(10,12,16,0.97)";
     ctx2d.fillRect(x0, y0, sw, sh);
@@ -2939,7 +3061,9 @@
     ctx2d.save();
     ctx2d.beginPath(); ctx2d.rect(x0, y0, sw, sh); ctx2d.clip();
     ctx2d.globalCompositeOperation = "lighter";
-    for (let i = 0; i < cols; i++) {
+    const pat = currentMode() === "deckspads" ? wavePat : 0;
+    if (pat) sxAltCols(sh, playX, mid, colPx, cols, which, pat);
+    for (let i = 0; i < (pat ? 0 : cols); i++) {
       const j = wvAt(i);
       const b = wvBass[j], m = wvMid[j], hi = wvHigh[j];
       const v = which === 0 ? Math.min(1, b * 0.8 + wvKick[j] * 0.45 + wvAmp[j] * 0.35) : Math.min(1, m * 0.65 + hi * 0.65 + wvAmp[j] * 0.25);
@@ -3158,6 +3282,7 @@
     const sy = h * 0.08;
     sxStrip(padX, sy, w - padX * 2, stripH, now, 0);
     sxStrip(padX, sy + stripH + 6 * dpr, w - padX * 2, stripH, now, 1);
+    stripRect.x = padX; stripRect.y = sy; stripRect.w = w - padX * 2; stripRect.h = stripH * 2 + 6 * dpr;
     const areaTop = sy + stripH * 2 + 14 * dpr, areaBot = h * 0.9;
     const r = Math.max(20, Math.min(w * 0.21, (areaBot - areaTop) * 0.4));
     const cy = (areaTop + areaBot) / 2 - 8 * dpr;
@@ -3709,7 +3834,15 @@
     skBg(1);
     const land = skLand(w, h), m = Math.min(w, h);
     const r = m * (land ? 0.36 : 0.38), cx = w / 2, cy = land ? h * 0.5 : h * 0.44;
-    const ang = skSpin(spSpin, now, 1.6);
+    spTouch.lay = { cx, cy, r };
+    let ang;
+    if (spTouch.held) { // v33: finger drives the platter
+      ang = spSpin.ang;
+      if (performance.now() - spTouch.lastMove > 45) spTouch.vel *= 0.78;
+      const a = Math.min(1, Math.abs(spTouch.vel) / 12);
+      if (a > 0.08) { SK.scratchT = now; SK.dir = Math.sign(spTouch.vel); SK.scratch = Math.max(SK.scratch, a); }
+      spSpin.jerkT = SK.scratchT;
+    } else ang = skSpin(spSpin, now, 1.6);
     ctx2d.fillStyle = rgbaOf(CYAN, 0.05 + SK.kickFlash * 0.08); ctx2d.beginPath(); ctx2d.arc(cx, cy, r * 1.35, 0, Math.PI * 2); ctx2d.fill();
     skPlatterBody(cx, cy, r * 0.82, ang, SK.kickFlash);
     skRingWave(cx, cy, r, r * 0.3, ang - Math.PI / 2, 160);
@@ -4932,6 +5065,7 @@
     // Lighto 2.0: route the canvas visual through the active mode.
     // Analysis (kick/bass/energy/beat/meters) above stays identical.
     const vm = currentMode();
+    if (vm !== "scratchplatter" && spTouch.held) spPlatterRelease();
     if (!isDeckMode(vm) && (scratchHeld || decks[0].offAng || decks[1].offAng)) { scratchReleaseAll(); for (const d of decks) { d.offAng = 0; d.offVel = 0; d.scr = 0; } for (let i = 0; i < 2; i++) scrVoice(i, 0, false); }
     if (SPACE_MODES[vm]) {
       energyLive = energy > 0.025;
@@ -5331,11 +5465,11 @@
   els.display.addEventListener("touchstart", (e) => {
     if (e.touches.length !== 1) { swT = 0; return; }
     // v31: a finger on a Decks platter is a scratch, never a mode swipe
-    if (scratchHeld > 0 || deckHit(e.touches[0].clientX, e.touches[0].clientY) >= 0 || padHit(e.touches[0].clientX, e.touches[0].clientY) >= 0) { swT = 0; return; }
+    if (scratchHeld > 0 || deckHit(e.touches[0].clientX, e.touches[0].clientY) >= 0 || padHit(e.touches[0].clientX, e.touches[0].clientY) >= 0 || colorHit(e.touches[0].clientX, e.touches[0].clientY) >= 0 || spHit(e.touches[0].clientX, e.touches[0].clientY)) { swT = 0; return; }
     swX = e.touches[0].clientX; swY = e.touches[0].clientY; swT = Date.now();
   }, { passive: true });
   els.display.addEventListener("touchend", (e) => {
-    if (!swT || modeMenuOpen || scratchHeld > 0) { if (scratchHeld > 0) swT = 0; return; }
+    if (!swT || modeMenuOpen || scratchHeld > 0 || spTouch.held) { if (scratchHeld > 0 || spTouch.held) swT = 0; return; }
     const t = e.changedTouches[0], dx = t.clientX - swX, dy = t.clientY - swY;
     if (Date.now() - swT < 700 && Math.abs(dx) > 50 && Math.abs(dy) < Math.abs(dx) * 0.6) {
       swUsed = true; setTimeout(() => (swUsed = false), 400);
@@ -5344,8 +5478,36 @@
     swT = 0;
   }, { passive: true });
 
-  // v31: platter scratching (pointer events; one finger per deck)
+  // v31/v33: platter scratching + pads (pointer events; one finger per deck). Move/up/cancel are listened on
+  // window so a finger that leaves the canvas, a lost capture or an iOS pointercancel can never leave a platter/pad stuck.
+  function touchBusy() { return scratchHeld > 0 || spTouch.held || padPointers.size > 0; }
+  const tapCand = new Map(); // pointerId -> { x, y, t } for waveform taps
+  const spTouch = { held: false, pid: null, lx: 0, ly: 0, lastAng: 0, lastTs: 0, vel: 0, lastMove: 0, lay: null };
+  function stuckGuard() { // drop any hold whose pointer is no longer captured by the canvas
+    for (const d of decks) if (d.held && d.cap && els.canvas.hasPointerCapture && !els.canvas.hasPointerCapture(d.pid)) scratchReleaseDeck(d);
+  }
+  function releaseEverything() {
+    scratchReleaseAll();
+    if (spTouch.held) spPlatterRelease();
+    for (const p of padSt) p.down.clear();
+    padPointers.clear(); tapCand.clear();
+  }
+  function spHit(clientX, clientY) {
+    if (currentMode() !== "scratchplatter" || !running || !spTouch.lay) return false;
+    const q = toCanvas(clientX, clientY), L = spTouch.lay;
+    return Math.hypot(q.x - L.cx, q.y - L.cy) <= L.r * 1.05;
+  }
+  function spAngle(e) { const q = toCanvas(e.clientX, e.clientY), L = spTouch.lay; return { a: Math.atan2(q.y - L.cy, q.x - L.cx), dist: Math.hypot(q.x - L.cx, q.y - L.cy) / L.r }; }
+  function spPlatterRelease() {
+    if (!spTouch.held) return;
+    spTouch.held = false; spTouch.pid = null;
+    spSpin.vel = Math.max(-0.02, Math.min(0.02, spTouch.vel / 1000)); // keep a little flick, then ease back to the beat spin
+    spSpin.jerkT = SK.scratchT;
+  }
   els.canvas.addEventListener("pointerdown", (e) => {
+    stuckGuard();
+    const ci = colorHit(e.clientX, e.clientY);
+    if (ci >= 0) { e.preventDefault(); cyclePadColor(ci); swT = 0; swUsed = true; setTimeout(() => (swUsed = false), 400); return; }
     const pi = padHit(e.clientX, e.clientY);
     if (pi >= 0) { // immediate response on pointerdown
       e.preventDefault();
@@ -5355,33 +5517,59 @@
       swT = 0;
       return;
     }
+    if (waveHit(e.clientX, e.clientY)) { tapCand.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() }); return; }
+    if (spHit(e.clientX, e.clientY)) {
+      if (spTouch.held) return;
+      e.preventDefault();
+      try { els.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      spTouch.held = true; spTouch.pid = e.pointerId; spTouch.lx = e.clientX; spTouch.ly = e.clientY; spTouch.vel = 0; spTouch.lastTs = e.timeStamp || performance.now(); spTouch.lastMove = performance.now();
+      spSpin.vel = 0; swT = 0; scrEnsureAudio();
+      return;
+    }
     const i = deckHit(e.clientX, e.clientY);
     if (i < 0) return; // outside the platters: leave swipes/taps alone
     const d = decks[i];
     if (d.held) return;
     e.preventDefault();
-    try { els.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    d.cap = false;
+    try { els.canvas.setPointerCapture(e.pointerId); d.cap = true; } catch (_) {}
     const p = deckPointAngle(e, i);
     d.held = true; d.pid = e.pointerId; scratchHeld++; scratchEver = true;
-    d.lastAng = p.a; d.holdAng = d.view; d.scrVel = 0; d.scrDir = 0; d.lastMoveT = performance.now(); d.vt = performance.now();
+    d.lastAng = p.a; d.lx = e.clientX; d.ly = e.clientY; d.holdAng = d.view; d.scrVel = 0; d.scrDir = 0; d.lastMoveT = performance.now(); d.lastTs = e.timeStamp || d.lastMoveT; d.vt = d.lastMoveT;
     swT = 0;
     scrEnsureAudio();
   });
   function scratchMove(e) {
+    if (spTouch.held && spTouch.pid === e.pointerId) {
+      const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [], list = evs.length ? evs : [e];
+      let sum = 0;
+      for (const ev of list) { const p = spAngle(ev); if (p.dist < 0.1) continue; sum += wrapPi(p.a - spAngle({ clientX: spTouch.lx, clientY: spTouch.ly }).a); spTouch.lx = ev.clientX; spTouch.ly = ev.clientY; }
+      if (sum) {
+        const ts = e.timeStamp || performance.now(), dt = Math.max(0.008, (ts - spTouch.lastTs) / 1000); spTouch.lastTs = ts;
+        spSpin.ang += sum; spTouch.lastMove = performance.now();
+        spTouch.vel = spTouch.vel * 0.5 + Math.max(-35, Math.min(35, sum / dt)) * 0.5;
+      }
+      e.preventDefault();
+    }
     for (let i = 0; i < 2; i++) {
       const d = decks[i];
       if (!d.held || d.pid !== e.pointerId) continue;
       const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
       const list = evs.length ? evs : [e];
+      let sum = 0; // total angular delta for this event batch (timing comes from ONE timestamp, so coalesced batches can't inflate speed)
       for (const ev of list) {
-        const p = deckPointAngle(ev, i);
-        if (p.dist < 0.1) continue; // too close to the spindle: angle is noise
-        const da = wrapPi(p.a - d.lastAng); d.lastAng = p.a;
-        if (!da) continue;
-        const now = performance.now(), dt = Math.max(0.004, (now - d.lastMoveT) / 1000);
-        d.lastMoveT = now;
-        d.holdAng += da;
-        const v = Math.max(-45, Math.min(45, da / dt));
+        // angle of the previous AND current finger position under the CURRENT layout, so a canvas resize / Party toggle /
+        // iOS toolbar change mid-scratch can't make the platter jump
+        const pc = deckPointAngle(ev, i);
+        if (pc.dist < 0.1) continue; // too close to the spindle: angle is noise
+        const pp = deckPointAngle({ clientX: d.lx, clientY: d.ly }, i);
+        sum += wrapPi(pc.a - pp.a); d.lx = ev.clientX; d.ly = ev.clientY; // per-sample wrap keeps ±π crossings seamless
+      }
+      if (sum) {
+        const ts = e.timeStamp || performance.now(), dt = Math.max(0.008, (ts - d.lastTs) / 1000); d.lastTs = ts;
+        d.lastMoveT = performance.now();
+        d.holdAng += sum;
+        const v = Math.max(-35, Math.min(35, sum / dt));
         const prev = d.scrVel;
         d.scrVel = d.scrVel * 0.55 + v * 0.45;
         if (Math.abs(prev) > 1.2 && Math.abs(v) > 1.2 && Math.sign(prev) !== Math.sign(v)) { d.scrKick = 1; d.scrFlip = 1; SK.dir = Math.sign(v); }
@@ -5389,23 +5577,40 @@
       e.preventDefault();
     }
   }
-  els.canvas.addEventListener("pointermove", scratchMove);
-  const padUp = (e) => {
-    if (!padPointers.has(e.pointerId)) return;
-    const pi = padPointers.get(e.pointerId); padPointers.delete(e.pointerId); padSt[pi].down.delete(e.pointerId);
-    swUsed = true; setTimeout(() => (swUsed = false), 400);
-  };
-  els.canvas.addEventListener("pointerup", padUp);
-  els.canvas.addEventListener("pointercancel", padUp);
-  const scratchUp = (e) => {
+  const pointerUp = (e) => {
+    // pads
+    if (padPointers.has(e.pointerId)) {
+      const pi = padPointers.get(e.pointerId); padPointers.delete(e.pointerId); padSt[pi].down.delete(e.pointerId);
+      swUsed = true; setTimeout(() => (swUsed = false), 400);
+    }
+    // platters
     for (const d of decks) if (d.held && d.pid === e.pointerId) {
       scratchReleaseDeck(d); swUsed = true; setTimeout(() => (swUsed = false), 400);
     }
+    if (spTouch.held && spTouch.pid === e.pointerId) { spPlatterRelease(); swUsed = true; setTimeout(() => (swUsed = false), 400); }
+    // waveform tap (pointerup only, small movement, short press)
+    const tc = tapCand.get(e.pointerId);
+    if (tc) {
+      tapCand.delete(e.pointerId);
+      if (e.type === "pointerup" && performance.now() - tc.t < 500 && Math.hypot(e.clientX - tc.x, e.clientY - tc.y) < 12 && waveHit(e.clientX, e.clientY)) { cycleWavePat(); swUsed = true; setTimeout(() => (swUsed = false), 400); }
+    }
     if (scrSnd.on) scrEnsureAudio();
   };
-  els.canvas.addEventListener("pointerup", scratchUp);
-  els.canvas.addEventListener("pointercancel", scratchUp);
-  els.canvas.addEventListener("lostpointercapture", scratchUp);
+  window.addEventListener("pointermove", scratchMove, { passive: false });
+  window.addEventListener("pointerup", pointerUp);
+  window.addEventListener("pointercancel", pointerUp);
+  els.canvas.addEventListener("lostpointercapture", pointerUp);
+  // iOS safety nets: a missed pointerup/cancel must never leave a platter or pad stuck
+  window.addEventListener("blur", releaseEverything);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "visible") releaseEverything(); });
+  ["touchend", "touchcancel"].forEach((ev) => window.addEventListener(ev, (e) => { if (!e.touches.length && (scratchHeld > 0 || spTouch.held || padPointers.size)) releaseEverything(); }, { passive: true }));
+  // iOS Safari: touch-action alone isn't always honoured on <canvas>; cancel the default for touches that land on interactive zones
+  const iosGuard = (e) => {
+    if (scratchHeld > 0 || spTouch.held || padPointers.size) { if (e.cancelable) e.preventDefault(); return; }
+    if (e.type === "touchstart") { const t = e.changedTouches[0]; if (t && (deckHit(t.clientX, t.clientY) >= 0 || padHit(t.clientX, t.clientY) >= 0 || colorHit(t.clientX, t.clientY) >= 0 || spHit(t.clientX, t.clientY)) && e.cancelable) e.preventDefault(); }
+  };
+  els.canvas.addEventListener("touchstart", iosGuard, { passive: false });
+  els.canvas.addEventListener("touchmove", iosGuard, { passive: false });
   // iOS only lets audio start from certain gestures: also (re)unlock on any tap/click when sound is on
   ["touchend", "click"].forEach((ev) => document.addEventListener(ev, () => { if (scrSnd.on) scrEnsureAudio(); }, { passive: true }));
   // Scratch-sound toggle chip (shown only in Decks mode)
@@ -5418,7 +5623,7 @@
     b.addEventListener("touchend", (e) => e.stopPropagation(), { passive: true });
     host.appendChild(b); syncDeckTools();
   })();
-  window.lightoPads = { layout: () => padLayout.map((l) => l && Object.assign({}, l)), state: () => padSt.map((p, i) => ({ flash: p.flash, taps: p.taps, combo: p.combo, down: p.down.size, corner: cornerGlow[i] })), sparks: () => sparks.length };
+  window.lightoPads = { colors: () => padColorIdx.slice(), palette: () => PAD_PALETTE.map((c) => c.n), colorDots: () => padLayout.map((l, i) => l && colorDot(i)), cycleColor: (i) => cyclePadColor(i), wavePattern: () => wavePat, waveNames: () => WAVE_PATS.slice(), stripRect: () => Object.assign({}, stripRect), spLayout: () => spTouch.lay && Object.assign({}, spTouch.lay), sp: () => ({ held: spTouch.held, ang: spSpin.ang, vel: spSpin.vel }), layout: () => padLayout.map((l) => currentMode() === "deckspads" && l ? Object.assign({}, l) : null), state: () => padSt.map((p, i) => ({ flash: p.flash, taps: p.taps, combo: p.combo, down: p.down.size, corner: cornerGlow[i] })), sparks: () => sparks.length };
   window.lightoScratch = { sound: () => scrSnd.on, setSound: (v) => setScratchSound(v, true), held: () => scratchHeld, deck: (i) => ({ view: decks[i].view, held: decks[i].held, off: decks[i].offAng, scr: decks[i].scr, vel: decks[i].scrVel }), layout: () => deckLayout.map((l) => l && Object.assign({}, l)), audio: () => ({ state: scrSnd.ctx && scrSnd.ctx.state, voices: scrSnd.voices.length, gains: scrSnd.voices.map((v) => v.g.gain.value) }) };
   document.addEventListener("click", (e) => {
     if (!themeSheetOpen) return;
@@ -5462,7 +5667,7 @@
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js?v=32", { updateViaCache: "none" }).catch(() => {});
+      navigator.serviceWorker.register("./sw.js?v=33", { updateViaCache: "none" }).catch(() => {});
     });
   }
 
